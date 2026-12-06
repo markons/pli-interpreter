@@ -1,0 +1,16 @@
+rc=0
+--- stdout
+preprocessor says:      compile-time constant
+unrolled line           1
+unrolled line           2
+unrolled line           3
+
+by key E002:            DIJKSTRA                4500
+sequential:
+E001                    HOPPER                  RSCH                    5000
+E002                    DIJKSTRA                MATH                    9999
+
+log file:
+L001                    ROW1        
+L002                    ROW2        
+--- stderr

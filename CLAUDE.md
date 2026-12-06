@@ -4,9 +4,14 @@ PL/I(F)-level interpreter in Python (PLY-based) + Tkinter IDE + embedded
 SQL. Owner: markons (Gabor Markon). Repo: github.com/markons/pli-interpreter.
 
 ## THIS folder is the source of truth
-Develop ONLY in this repo clone. A stale pre-repo copy may still exist at
-`C:\Users\maga1\Documents\code\pli\` (+ `pli_ide.py` beside it) — it lacks
-SQL support and newer fixes; do not edit it (deletion pending owner's OK).
+Develop ONLY in this repo clone. The stale pre-repo copy at
+`C:\Users\maga1\Documents\code\pli\` (+ `pli_ide.py`, `pli.bat`,
+`pli-ide.bat` beside it) was DELETED 2026-12-06 with the owner's OK (it
+was a clean checkout of github.com/markons/pli, so nothing was lost).
+A second clone `C:\Users\maga1\Documents\code\pli-interpreter` still
+exists: its uncommitted Java v0.11/v0.12 work was ported here and
+committed 2026-12-06 (v0.13.0); discard that clone only with the owner's
+OK.
 
 ## Run / test
 - Run a program: `python -m pli pli\examples\hello.pli` (from repo root);
@@ -20,6 +25,14 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
   `pli.bat`/`bin/pli` unchanged since they just forward `%*`/`"$@"`).
   See `pli/examples/parmdemo.pli`. No `--parm` ⇒ parmvar receives ''.
 - IDE: `python pli_ide.py [file.pli]` or `pli-ide.bat` / `bin/pli-ide`.
+- AUTOMATED regression (2026-12-06): `python scripts/test_examples.py`
+  runs every example below with its fixtures and diffs stdout+stderr+rc
+  against `tests/golden/<name>.out` (`--update [name.pli]` re-records,
+  `-v` shows diffs; wall-clock examples are digit-masked, stage5's
+  multitask output is compared order-free - its thread prints race).
+  `python -m unittest discover tests` = unit tests (test_values.py,
+  test_streams.py). Run them plus test_examples.py and test_pygen.py
+  before/after any interpreter refactor.
 - Regression: run every `pli/examples/*.pli` (skip `empdef.pli` — include
   member; skip `sqldemo_db2.pli` and `sqldemo.pli` — both need a real
   Db2 (`sqldemo.pli` now targets a live internal ABS connection, not
@@ -77,6 +90,63 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
   `run_file`/`Interpreter.__init__` all take `parm=""`; `pli/__main__.py`
   pulls `--parm STRING` out of argv anywhere in the list; the IDE has a
   "Parameter (PARM)" notebook tab feeding `Interpreter(parm=...)`.
+- `values.py` (2026-12-06, architecture candidate #2): the scalar value
+  algebra moved OUT of interpreter.py - value types (PLIError, BitStr,
+  PLICondition, LabelValue/EventValue/Pointer/Area/EntryValue), DISABLED
+  prefix set (mutate in place only), default_value, to_number/to_string/
+  to_bits/is_true, convert, unspec, and the operators operate/arith/
+  unary/compare/bitop. Pure functions, no interpreter state. interpreter.py
+  re-imports every name, so `from .interpreter import X` still works.
+  Aggregate broadcasting (arrays/structures) stays in the interpreter
+  (binop_value/unop_value/_array_binop/_struct_binop) and calls
+  values.operate per element - it belongs to the storage module later.
+  KNOWN INCONSISTENCY kept on purpose (behaviour change, owner's call):
+  ON CONVERSION retry (`Interpreter._convert`) only wraps plain variable
+  assignment + DO REPEAT; array elements/struct members/DEFINED use plain
+  convert. Bug fixed with it: decimal TEXT into FIXED DEC(p,q) went via
+  float and lost a unit ('19.99' -> 19.98; GET LIST 0.29 -> 0.28) - now
+  exact in convert(), and GET LIST tokens like 0.29 become FixedDec
+  (same rule as the lexer's decimal literals).
+- `streams.py` (2026-12-06, architecture candidate #3): STREAM I/O
+  cursors. OutStream (column, line_no, page_size, paged, on_endpage
+  callback) / InStream (tokens, line/pos, from_string, echo for COPY,
+  before_read = flush current output). The interpreter holds `sysin`,
+  `sysprint` and points `inp`/`out` at the stream a GET/PUT addresses
+  (FILE -> PLIFile.in_stream/out_stream, created lazily, dropped on
+  CLOSE; STRING -> a throwaway stream). Old attrs stdout/stdin/column
+  are read-only properties of the CURRENT stream; line_no/page_size are
+  SYSPRINT's (settable). Attached tasks get `sysprint.fork()` (own
+  column, ENDPAGE dispatched in the task). Paging/ENDPAGE only on paged
+  streams: SYSPRINT and PRINT files (ENDPAGE(f) for the latter is new).
+  BUG FIXED by it: every PUT FILE line advanced SYSPRINT's line_no, so
+  SYSPRINT's ENDPAGE fired during file output AND its ON-unit output
+  was written INTO the data file (stdout was swapped at the time).
+  Record I/O (_exec_io, LOCATE/EVENT/EXCLUSIVE) is NOT part of this
+  module yet.
+- Open-items cleanup (2026-12-06, owner-approved, committed in v0.13.0):
+  (a) Java v0.11 structures + v0.12 record I/O PORTED here from the
+  second clone C:\Users\maga1\Documents\code\pli-interpreter (it only
+  existed as uncommitted changes there, base ac25006): `git apply` of
+  its javagen.py/PLI.java diff applied cleanly on HEAD; recio/structest/
+  structest2.pli copied. All 10 in-scope examples pass
+  `build_java.py --diff` (stage1/3/5/6/builtins hit documented
+  CodegenError scope cuts). The second clone's changes are still there
+  (untouched) - safe to discard once committed here. (b) javagen:
+  RETURN(x) in a proc WITHOUT RETURNS emitted `return x;` in a void
+  method (hello.pli's `return(0)` never compiled, pre-existing) - now
+  evaluates+discards x like the interpreter. (c) `ProgramCancelled` +
+  `Interpreter.cancel_event` (checked in exec_stmt; NOT a PL/I
+  condition, ON-units can't catch it); the IDE passes its stop_flag, so
+  Stop now ends compute loops with no I/O. pygen-compiled code does not
+  check it. (d) `_close_runtimes(commit)` closes SQL AND the DL/I IRIS
+  connection (it was discarded as `_conn` and never closed) on every
+  exit path. (e) `expand_source` is an instance method passing
+  self.password_prompt to preprocess() (IDE dialog now reaches the
+  run-time %INCLUDE DB2 fallback). (f) `_spawn_task` gives the task its
+  own proc_stack/checked copies (were shared with the parent thread).
+  (g) test scripts delete stage4_/stage9_/recio_*.dat before+after each
+  run (recio opens its master UPDATE - a leftover changed its output).
+  Tests: tests/test_runtime.py.
 - `fixeddec.py` exact FIXED DECIMAL(p,q), N=15, PL/I F result-precision
   rules; int/int division deliberately NOT scale-preserving (documented
   deviation). Has __round__/__trunc__/__complex__ — needed by picture/
@@ -117,8 +187,8 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
   BUILTIN;`). The Java backend (`javagen.py`) already raised a clear
   `CodegenError` for the `BUILTIN` attribute (its generic
   unsupported-attribute path) — left as-is, no gap there.
-- GENERIC / DO REPEAT / iSUB defining (2026-11-23, NOT committed -
-  awaiting owner test): GENERIC is NOT a keyword - grammar rule
+- GENERIC / DO REPEAT / iSUB defining (2026-11-23, committed in
+  1ece037): GENERIC is NOT a keyword - grammar rule
   `attr : ID LPAREN generic_list RPAREN` (action checks the ID is
   GENERIC); items `name WHEN(descs)` | `name ENTRY(descs)` (F-level) |
   `name OTHERWISE`; desc = attr_seq | `*` | `(bounds) attr_seq`.
@@ -337,8 +407,70 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
   asked for it to be ported here instead. `markons/pli` was NOT
   deleted (owner's choice) — it now has a stale, duplicate copy of
   this feature; this repo is the one to keep developing.
-- NOT committed/pushed yet — awaiting owner test/approval per the
-  standing convention above.
+- Committed in ac25006.
+
+## Python generator (pli/pygen.py + pli/pyrt.py, experimental)
+- THIS is the roadmap's "transpile-to-Python backend (keep runtime
+  lib)" perf item (unlike javagen, which is a separate track).
+  `python -m pli.pygen prog.pli [more] [-o out.py] [--stats] [--run]`;
+  validation = `python scripts/test_pygen.py [name.pli...] [-v]
+  [--keep DIR]` (every example generated vs `python -m pli`: stdout,
+  stderr AND rc byte-identical; builtins.pli/support_stamp.pli are
+  wall-clock-volatile, rc-only). All examples pass.
+- Design: generated code does NOT reimplement semantics. Runtime =
+  `pyrt.Runtime(Interpreter)`; variables are Python locals aliasing the
+  interpreter's own Variable/PLIArray boxes (also declared in
+  Environment objects, so interpreter fallbacks see the same storage).
+  Anything not compiled -> `rt.ex(node_index, env)` / `rt.ev(...)`
+  runs the AST node in the interpreter. Node indexes = pre-order
+  numbering (`pyrt.number_nodes`) of the program re-parsed at start-up
+  from the embedded, already-preprocessed TEXTS (no re-preprocessing).
+  `Procedure.compiled` hook in `call_procedure` routes interpreter-made
+  calls (ON-units, fallbacks, GENERIC...) to compiled functions;
+  `run_program(program, compiled)` attaches top-level ones.
+- Interpreter refactors made for it (behaviour-preserving, regression
+  byte-identical to HEAD): run_multi split into parse_sources/
+  expand_source/parse_expanded/run_program; eval_BinOp/eval_UnOp ->
+  binop_value/unop_value; _arg_cell tail -> module `dummy_cell`; PUT
+  LIST -> put_list_value/_put_list_scalar; _put_edit ->
+  put_edit_values. Exact-type fast paths (plain int/float only) in
+  to_number, convert (int -> FIXED(p,0)), binop_value, _compare (+
+  shared _B1/_B0 BitStr results, _POW10 cache) -- interpreter got
+  ~20% faster as a side effect.
+- exec_block semantics are mirrored exactly: every statement of a
+  statement list is wrapped `try/except PLICondition ->
+  dispatch_condition` (resume at next statement of THAT list);
+  THEN/ELSE/WHEN bodies are not wrapped (exec_stmt, not exec_block).
+  Lists containing a GOTO target label become a `_pcN` dispatch loop
+  (`if _pc <= i:` per statement, `except GotoSignal`). goto_targets =
+  labels named by any Goto node anywhere (ON-units/fallbacks included);
+  a GOTO through a label variable, or any EXEC SQL (WHENEVER ... GOTO is
+  inside opaque SQL text -- this was a real bug caught by the
+  differential test), makes every label a target.
+- Loops: `while True:` with the UNTIL/increment at the TOP guarded by
+  `_firstN` so ITERATE == `continue` still runs UNTIL + increment; TO is
+  re-evaluated every pass, BY once, all WHILEs evaluated (interpreter
+  does), single-value DO = `for _once in (0,):`. LEAVE/ITERATE compile
+  to break/continue only when the target is the innermost Python loop
+  with no dispatch loop (barrier) in between; otherwise `raise
+  LeaveSignal/IterateSignal(label)` and the target loop gets a catch
+  wrapper (fallback statements containing LEAVE/ITERATE mark every
+  enclosing loop).
+- Static scopes (Analyzer): a name is aliased only if its DCL is in
+  the procedure's leading "prefix region" (DCL/Null statements before
+  anything executable) -- the interpreter executes DCL in order, so a
+  later DCL could be preceded by an implicit declaration. Implicit
+  (undeclared) names are pre-declared at entry (`rt.implicit`) only if
+  no ancestor/descendant procedure also uses the name implicitly, it is
+  not used inside a BEGIN block, and it isn't SQLCODE/SQLSTATE/SQLERRM
+  (set by sql.py in global_env); otherwise dynamic via fallback.
+  Procedures with ENTRY statements (and their nested procs) are left to
+  the interpreter entirely.
+- bench.pli: ~3-4x faster than interpreted after the shared ~0.5 s PLY
+  grammar-build start-up. Next perf steps: compile GET LIST, structures
+  / qualified refs, common builtins inline, type-specialized arithmetic
+  for statically FIXED BIN operands, cache the parse (pickle AST)
+  to kill start-up.
 
 ## Java transpiler (pli/javagen.py, v0.12.0, experimental — separate
 ## track from the roadmap's "transpile-to-Python" perf item, don't conflate)
@@ -415,8 +547,8 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
     against `python -m pli` via --diff.
   - Full existing example suite (10 programs) re-verified after the
     CONCAT fix — all still byte-for-byte identical, no regressions.
-  - NOT committed/pushed yet — awaiting owner test/approval per the
-    standing convention; 4 medium-tier items remain (PICTURE,
+  - Committed 2026-12-06 in v0.13.0 (ported from the second clone, see
+    top of file); 4 medium-tier items remain (PICTURE,
     BASED/POINTER/CONTROLLED, exact FIXED DECIMAL, EXEC SQL).
 - v0.11.0: STRUCTURES (medium tier, item 1 of 6 — remaining: PICTURE,
   BASED/POINTER/CONTROLLED, record I/O, exact FIXED DECIMAL, EXEC SQL;
@@ -522,8 +654,8 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
     (unqualified member write+read, array member inside a structure,
     CALL passing a structure MEMBER by reference) — both verified
     identical between python -m pli and the Java backend via --diff.
-  - NOT committed/pushed yet — this is a checkpoint pause, not a stop;
-    5 more medium-tier items remain (PICTURE, BASED/POINTER/CONTROLLED,
+  - Committed 2026-12-06 in v0.13.0. At the time 5 more medium-tier
+    items remained (PICTURE, BASED/POINTER/CONTROLLED,
     record I/O, exact FIXED DECIMAL, EXEC SQL), each comparable in size
     to structures alone or larger (SQL especially). Deliberately landed
     as a separate, reviewable unit rather than one giant multi-feature
@@ -709,11 +841,7 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
   6. pli/examples/javaext.pli added (all 6 features in one program,
      avoids BEGIN blocks — not supported — declares/nested SUMTO proc
      directly in JAVAEXT's body instead, same shape as stage5.pli).
-  7. NOT committed/pushed yet — awaiting owner test/approval per the
-     standing convention above (this round moved faster since the
-     owner pre-authorized "don't ask permission again", but that was
-     about tool-call confirmations, not the separate commit-approval
-     gate, which still stands).
+  7. Committed in 2a18bdd (v0.10.0).
 
 ## IDE (pli_ide.py, Tk, stdlib)
 - Worker-thread run; GUI↔worker via out_queue tuples (kind first:
@@ -755,7 +883,8 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
 - Waiting: Rust port (plan exists — lalrpop/logos, Signal enum instead
   of exceptions, ODBC for Db2, conformance suite R0 first).
 - Perf ladder when needed: parse-table cache → dispatch table → PyPy →
-  transpile-to-Python backend (keep runtime lib) → only then native.
+  transpile-to-Python backend (keep runtime lib; FIRST VERSION DONE
+  2026-11-23 -- pli/pygen.py, see its section) → only then native.
 - SQL next steps by priority: indicator variables, EXECUTE IMMEDIATE,
   server-side cursors for WHERE CURRENT OF.
 - "Large apps" gaps: separate compilation/external procedures, IDE
@@ -814,6 +943,25 @@ SQL support and newer fixes; do not edit it (deletion pending owner's OK).
   bundled: ibm_db (redistribution/size). NOT built/verified: Linux
   binary (only via CI once pushed — no Linux machine available here),
   macOS.
+  - Nuitka backend (2026-11-29, committed 2026-12-06 in v0.13.0):
+    `scripts/build.py --nuitka [--with-db2]` (both modes; --with-db2
+    requires --nuitka). Onefile, --include-package=pli, output copied
+    to dist/. Generic interpreter ~17 MB, +Db2 ~34 MB; first build
+    10+ min. Db2 bundling lessons (each cost a rebuild): (1)
+    --include-data-dir silently DROPS .dll files -> use
+    --include-raw-dir=<clidriver>=clidriver; (2) Nuitka copies
+    db2app64/db2cli64/... into the app root as ibm_db.pyd deps, where
+    they fail with "side-by-side configuration is incorrect" (their
+    manifests/CRT dirs stay in clidriver/bin) -> --noinclude-dlls=
+    db2*.dll; (3) sql.py now registers <pkg-parent>/clidriver/bin (and
+    sys._MEIPASS) via add_dll_directory + IBM_DB_HOME BEFORE the first
+    ibm_db import (no-op from source - no such dir). Verified: owner ran
+    sqldemo_db2.pli from the Nuitka exe against local Db2 LUW 12.1
+    (localhost:25000/SAMPLE, user maga1 - pli_dbc.json SAMPLE was
+    pointing at a stale 172.22.90.228:50000/db2inst1, now fixed).
+    `!` commands in Claude Code run in Git Bash (use forward slashes)
+    and can't answer getpass - owner must run Db2 demos in a real
+    terminal.
   - Phase 2 (still open): compose with the transpile-to-Python backend
     for speed once that exists.
   - Phase 3 (still deferred): true native (C or, preferably, via the

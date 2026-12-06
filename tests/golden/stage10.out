@@ -1,0 +1,16 @@
+rc=0
+--- stdout
+LEN =                   5   2   4   6   8  10
+
+P1+P2 =                 4                       5
+P1*10 =                 30                      40
+-P1   =                 -3                      -4
+
+ADD(3,4) via entry var =                        7
+MUL(3,4) via entry var =                        12
+
+list in POOL:  28  21  14   7
+O = EMPTY?              '0'B
+
+done.
+--- stderr

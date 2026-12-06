@@ -1,0 +1,4 @@
+rc=0
+--- stdout
+PARM =                  HELLO FROM PARM
+--- stderr

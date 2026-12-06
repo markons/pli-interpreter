@@ -1,0 +1,46 @@
+/* CPU-bound benchmark: interpreter vs generated Python (pli.pygen).
+   python -m pli pli/examples/bench.pli
+   python -m pli.pygen pli/examples/bench.pli --run                    */
+BENCH: PROC OPTIONS(MAIN);
+   DCL FLAGS(30000) BIT(1);
+   DCL (I, J, COUNT, LAST) FIXED BIN(31);
+   DCL SUM FIXED BIN(31) INIT(0);
+   DCL S CHAR(200) VARYING INIT('');
+
+   /* sieve of Eratosthenes */
+   FLAGS = '1'B;
+   COUNT = 0;
+   DO I = 2 TO 30000;
+      IF FLAGS(I) THEN DO;
+         COUNT = COUNT + 1;
+         LAST = I;
+         DO J = I + I TO 30000 BY I;
+            FLAGS(J) = '0'B;
+         END;
+      END;
+   END;
+   PUT SKIP LIST('PRIMES <= 30000:', COUNT, 'LARGEST:', LAST);
+
+   /* nested arithmetic loops */
+   DO I = 1 TO 300;
+      DO J = 1 TO 300;
+         SUM = SUM + MOD(I * J, 7);
+      END;
+   END;
+   PUT SKIP LIST('MOD SUM:', SUM);
+
+   /* recursive calls */
+   PUT SKIP LIST('FIB(20):', FIB(20));
+
+   /* string building */
+   DO I = 1 TO 2000;
+      S = SUBSTR(S || CHAR(MOD(I, 10)), 1, MIN(LENGTH(S) + 1, 150));
+   END;
+   PUT SKIP LIST('STRING LENGTH:', LENGTH(S));
+
+FIB: PROC(N) RETURNS(FIXED BIN(31)) RECURSIVE;
+   DCL N FIXED BIN(31);
+   IF N <= 2 THEN RETURN(1);
+   RETURN(FIB(N - 1) + FIB(N - 2));
+END FIB;
+END BENCH;

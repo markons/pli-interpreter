@@ -1,0 +1,7 @@
+rc=0
+--- stdout
+match(HELLO.TXT, H?LLO.*) =                     '1'B
+match(ABC, A[XYZ]C)     =                       '0'B
+match(AXC, A[XYZ]C)     =                       '0'B
+match(ABD, A[XYZ]C)     =                       '0'B
+--- stderr

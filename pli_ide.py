@@ -38,6 +38,7 @@ from pli.lexer import LexError, reserved            # noqa: E402
 from pli.parser import PLIParser, ParseError        # noqa: E402
 from pli.preproc import preprocess, PreprocError    # noqa: E402
 from pli.interpreter import (Interpreter, PLIError,           # noqa: E402
+                             ProgramCancelled,
                              _BUILTINS, _NILADIC_BUILTINS)
 from pli.build import build as build_exe_file               # noqa: E402
 
@@ -685,9 +686,10 @@ class PLIIDE(tk.Tk):
                 interp = Interpreter(stdin=sysin, stdout=writer, parm=parm)
                 interp.parser = self.parser        # reuse built grammar
                 interp.password_prompt = self._ask_password
+                interp.cancel_event = self.stop_flag   # Stop works mid-loop
                 interp.run(source, incdir)
                 self.out_queue.put(("done", "program ended normally"))
-            except StopRun:
+            except (StopRun, ProgramCancelled):
                 self.out_queue.put(("done", "stopped by user"))
             except (PLIError, ParseError, LexError, PreprocError) as e:
                 self.out_queue.put(("err", "%s: %s"
@@ -701,8 +703,7 @@ class PLIIDE(tk.Tk):
     def stop_program(self):
         self.stop_flag.set()
         self._set_console(False)
-        self.status.config(text="stop requested "
-                           "(takes effect on next output or input)")
+        self.status.config(text="stop requested")
 
     # ---- build standalone EXE ----------------------------------------------
 

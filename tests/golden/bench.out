@@ -1,0 +1,8 @@
+rc=0
+--- stdout
+
+PRIMES <= 99999:        9999                    LARGEST:                99999
+MOD SUM:                999999
+FIB(99):                9999
+STRING LENGTH:          999
+--- stderr

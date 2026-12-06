@@ -1,0 +1,11 @@
+rc=0
+--- stdout
+match(HELLO.TXT, H?LLO.*)   =                   '1'B                      expect 1
+match(HELLO, HELLO)        =                    '1'B                      expect 1
+match(HELLO, HELLX)        =                    '0'B                      expect 0
+match(AXC, A[XYZ]C)        =                    '1'B                      expect 1
+match(ABC, A[XYZ]C)        =                    '0'B                      expect 0
+match(ABC, A[BC)  (unclosed)=                   '0'B                      expect 0
+match(FILE.TXT, *.TXT)     =                    '1'B                      expect 1
+match(README, *)           =                    '1'B                      expect 1
+--- stderr

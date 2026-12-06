@@ -1,0 +1,7 @@
+rc=0
+--- stdout
+
+jobs checked:           6
+  RC=0 :                3
+  RC<>0:                3
+--- stderr

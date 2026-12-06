@@ -1,0 +1,9 @@
+rc=0
+--- stdout
+ID (unqualified read) = 42
+SCORES =                10                      20                      30
+TOTAL via by-ref member CALL =                  60
+
+whole REC via PUT LIST:
+42                      10                      20                      30                      60
+--- stderr

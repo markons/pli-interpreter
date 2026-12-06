@@ -1,0 +1,27 @@
+rc=0
+--- stdout
+LEFT   :                [AB....]
+RIGHT  :                [....AB]
+CENTER :                [**AB**]
+REVERSE:                DESSERTS
+SEARCH :                9
+SEARCHR:                9
+VERIFYR:                9
+TALLY  :                9
+TRIM   :                [DATA]
+INDEX+ :                9
+BOOL XOR:               '9999'B
+STRING :                [KEYVAL9]
+
+DIVIDE(9,9,9,9)   =     9.99
+ADD(9.99,9.9,9,9) =     9.99
+MULTIPLY(9.9,9,9,9)=    9.99
+ROUND(9.999,9)    =     9.99
+SUM(A), PROD(A)   =     99                      99
+ATAN(9,9) deg     =     99
+SINH(9)           =     9.9999999999999999
+ERF(9)            =     9.9999999999999999
+DATETIME len      =     99
+RANDOM in [9,9)   = OK
+SQRT(9) via DCL BUILTIN =                       9.9999999999999999
+--- stderr

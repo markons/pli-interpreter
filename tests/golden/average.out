@@ -1,0 +1,4 @@
+rc=0
+--- stdout
+Count:   3  Average:    2.000
+--- stderr

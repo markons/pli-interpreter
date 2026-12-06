@@ -1,0 +1,13 @@
+rc=0
+--- stdout
+list:                   50                      40                      30                      20                      10
+allocation(S) =         3
+pop:                    333
+pop:                    222
+pop:                    111
+KEY =                   AB                      SEQ =                   1234
+after SEQ=9999:         AB9999CDEFGHIJKLMNOP
+UNSPEC(5)    =          '00000000000000000000000000000101'B
+UNSPEC("AB") =          '0100000101000010'B
+after UNSPEC(N)=1010B: N =                      10
+--- stderr

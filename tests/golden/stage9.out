@@ -1,0 +1,15 @@
+rc=0
+--- stdout
+SQUARE(9) at compile time =                     81
+100 with tax:           108.00
+200 with tax:           216.00
+ADDTAX was called       2                       times
+
+log records via READ SET:
+R001                    ITEM1                   10
+R002                    ITEM2                   20
+R003                    ITEM3                   30
+
+region 2 id =           K2  
+async read got:         R001                    status                  0
+--- stderr

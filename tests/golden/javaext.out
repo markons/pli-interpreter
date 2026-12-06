@@ -1,0 +1,27 @@
+rc=0
+--- stdout
+M(2,3) =                23                        HBOUND(M,1)=          3                         HBOUND(M,2)=          3
+T(0,1)=                 1                        T(2,3)=                9                         LBOUND(T,1)=          0
+N(2,3) after N=M:       23
+A(3) after A=0:         0
+B(1) after B=A:         0
+
+Z =                     3+4I                      W =                   1-2I
+Z+W =                   4+2I                      Z*W =                 11-2I
+ABS(Z) =                5                         CONJG(Z) =            3-4I
+REAL(Z) =               3                         IMAG(Z) =             4
+Z = W ?                 '0'B                      Z ^= W ?              '1'B
+
+tasks launched
+both complete, RESULTS(1)=                      45150                    RESULTS(2)=            125250
+completion(E1)=         '1'B                     status(E1)=            0
+
+ROW=4                   COL=4                   M(2,3)=23;
+after GET DATA: ROW=    5                        COL=                   5
+
+assembled: [            sum=                    10                      ]
+from string: X=         11                       Y=                     22
+
+A    1  B    2
+   7   8   9
+--- stderr

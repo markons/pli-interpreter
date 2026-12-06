@@ -1,0 +1,95 @@
+/* Exercises the control-flow mapping of the PL/I -> Python generator
+   (pli/pygen.py): GOTO dispatch, labeled LEAVE/ITERATE across nested
+   loops, ON-units that GOTO back into compiled code, condition
+   resumption, DO UNTIL + ITERATE, REPEAT, SELECT(subject), implicit
+   variables, nested procedures sharing outer variables, by-reference
+   arguments, multiple and whole-array assignment.
+   python -m pli.pygen pli/examples/pygen_demo.pli --run              */
+PYDEMO: PROC OPTIONS(MAIN);
+   DCL (I, J, N) FIXED BIN(31);
+   DCL TOTAL     FIXED BIN(31) INIT(0);
+   DCL V(5)      FIXED BIN(31);
+   DCL S         CHAR(20) VARYING;
+   DCL TRIES     FIXED BIN(31) INIT(0);
+
+   /* GOTO loop within one statement list */
+   N = 0;
+AGAIN:
+   N = N + 1;
+   IF N < 3 THEN GOTO AGAIN;
+   PUT SKIP LIST('GOTO LOOP N =', N);
+
+   /* labeled LEAVE / ITERATE across nested loops */
+OUTER:
+   DO I = 1 TO 5;
+      DO J = 1 TO 5;
+         IF J > I THEN ITERATE OUTER;
+         IF I * J = 12 THEN LEAVE OUTER;
+         TOTAL = TOTAL + I * J;
+      END;
+   END OUTER;
+   PUT SKIP LIST('NESTED TOTAL =', TOTAL, 'I =', I, 'J =', J);
+
+   /* DO UNTIL with ITERATE: UNTIL is still tested after ITERATE */
+   K = 0;                      /* K is implicit: FIXED BIN */
+   DO UNTIL (K >= 6);
+      K = K + 1;
+      IF MOD(K, 2) = 0 THEN ITERATE;
+      PUT SKIP LIST('ODD', K);
+   END;
+
+   /* DO REPEAT */
+   S = '';
+   DO I = 1 REPEAT I * 3 WHILE (I < 100);
+      S = S || TRIM(CHAR(I)) || ' ';
+   END;
+   PUT SKIP LIST('REPEAT', S);
+
+   /* condition resumes at the next statement of the interrupted list */
+   ON ZERODIVIDE BEGIN;
+      PUT SKIP LIST('ZERODIVIDE HANDLED');
+   END;
+   N = 0;
+   J = 10 / N;
+   PUT SKIP LIST('RESUMED AFTER ZERODIVIDE');
+
+   /* ON-unit GOTO back into compiled code */
+   ON CONVERSION BEGIN;
+      TRIES = TRIES + 1;
+      GOTO RECOVER;
+   END;
+   I = 'ABC';
+   PUT SKIP LIST('NOT REACHED');
+RECOVER:
+   PUT SKIP LIST('RECOVERED, TRIES =', TRIES);
+
+   /* SELECT with a subject */
+   DO I = 1 TO 4;
+      SELECT (I);
+         WHEN (1, 3) PUT SKIP LIST(I, 'ODD');
+         WHEN (2)    PUT SKIP LIST(I, 'TWO');
+         OTHERWISE   PUT SKIP LIST(I, 'OTHER');
+      END;
+   END;
+
+   /* nested procedure, by-reference args, outer variables */
+   V = 0;                      /* whole-array assignment */
+   CALL FILL(V, 7);
+   PUT SKIP LIST('FILLED', SUM(V), 'TOTAL NOW', TOTAL);
+   I, J = SQUARE(4);           /* multiple assignment */
+   PUT SKIP LIST('SQUARES', I, J);
+
+FILL: PROC(A, X);
+   DCL A(*) FIXED BIN(31), X FIXED BIN(31);
+   DCL M FIXED BIN(31);
+   DO M = LBOUND(A, 1) TO HBOUND(A, 1);
+      A(M) = X * M;
+   END;
+   TOTAL = -1;                 /* outer variable, lexical scope */
+END FILL;
+
+SQUARE: PROC(Q) RETURNS(FIXED BIN(31));
+   DCL Q FIXED BIN(31);
+   RETURN(Q * Q);
+END SQUARE;
+END PYDEMO;

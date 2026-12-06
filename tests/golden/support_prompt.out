@@ -1,0 +1,6 @@
+rc=0
+--- stdout
+enter dataset name:
+
+you entered:            x
+--- stderr

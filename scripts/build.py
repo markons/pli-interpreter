@@ -26,13 +26,28 @@ get both a Windows and a Linux binary, run this script once on each OS
 .github/workflows/release.yml does automatically for interpreter-mode
 builds).
 
-The build intentionally does NOT bundle the optional ibm_db (Db2)
+By default the build does NOT bundle the optional ibm_db (Db2)
 driver: it pulls in a large native client library with its own
-redistribution terms, so Db2 support (and hence EXEC SQL CONNECT TO a
-Db2 database) stays a source-install extra (`pip install ibm_db`) not
-available in binaries built by this script.  sqlite-backed EXEC SQL
-works out of the box, since sqlite3 is part of the Python standard
-library.
+redistribution terms.  sqlite-backed EXEC SQL works out of the box,
+since sqlite3 is part of the Python standard library.
+
+Options (both modes):
+
+    --nuitka     compile with Nuitka (Python -> C -> native) instead of
+                 freezing with PyInstaller: smaller, faster exe; first
+                 build takes ~10+ minutes (later ones use Nuitka's cache).
+                 Needs `pip install nuitka`; Nuitka fetches a C compiler
+                 (zig/MinGW) itself on Windows if none is usable.
+    --with-db2   (requires --nuitka) also bundle ibm_db + its clidriver
+                 so EXEC SQL CONNECT TO a Db2 database works from the
+                 exe (~+17 MB).  Two non-obvious Nuitka flags make this
+                 work: --include-raw-dir (--include-data-dir silently
+                 drops .dll files) and --noinclude-dlls=db2*.dll (Nuitka
+                 would otherwise copy the Db2 DLLs into the app root,
+                 away from their side-by-side manifests in clidriver/bin,
+                 and Windows then refuses to load them).  pli/sql.py
+                 registers the bundled clidriver/bin before importing
+                 ibm_db.
 """
 import argparse
 import os
@@ -107,6 +122,92 @@ def run_pyinstaller(entry, name):
     return exe
 
 
+def check_nuitka():
+    try:
+        import nuitka  # noqa: F401
+    except ImportError:
+        print("Nuitka is not installed. Run:\n"
+             "    pip install nuitka\nand try again.", file=sys.stderr)
+        sys.exit(2)
+
+
+def _find_clidriver():
+    """Locate the clidriver directory that ships with the ibm_db wheel."""
+    import importlib.util
+    import site
+    dirs = []
+    spec = importlib.util.find_spec("ibm_db")
+    if spec and spec.origin:
+        dirs.append(os.path.dirname(spec.origin))
+    try:
+        dirs += list(site.getsitepackages()) + [site.getusersitepackages()]
+    except Exception:
+        pass
+    if os.environ.get("IBM_DB_HOME"):
+        return os.environ["IBM_DB_HOME"].strip('"')
+    for d in dirs:
+        cand = os.path.join(d, "clidriver")
+        if os.path.isdir(os.path.join(cand, "bin")):
+            return cand
+    if spec is None:
+        print("--with-db2: ibm_db is not installed (pip install ibm_db)",
+             file=sys.stderr)
+    else:
+        print("--with-db2: ibm_db found but no clidriver directory next "
+             "to it (set IBM_DB_HOME)", file=sys.stderr)
+    sys.exit(2)
+
+
+def run_nuitka(entry, name, with_db2=False):
+    outdir = os.path.join(ROOT, "build", "nuitka", name)
+    exe_name = name + _exe_suffix()
+    nofollow = ["jaydebeapi", "jpype", "iris", "tkinter"]
+    args = [
+        sys.executable, "-m", "nuitka", entry,
+        "--onefile",
+        "--assume-yes-for-downloads",
+        "--include-package=pli",
+        "--output-dir=" + outdir,
+        "--output-filename=" + exe_name,
+    ]
+    if with_db2:
+        clidriver = _find_clidriver()
+        args += [
+            "--include-module=ibm_db",
+            "--include-module=ibm_db_dbi",
+            "--include-raw-dir=%s=clidriver" % clidriver,
+            "--noinclude-dlls=db2*.dll",
+        ]
+    else:
+        nofollow += ["ibm_db", "ibm_db_dbi"]
+    args.append("--nofollow-import-to=" + ",".join(nofollow))
+    print("Running Nuitka (first build can take 10+ minutes):\n  "
+         + " ".join(args))
+    rc = subprocess.call(args)
+    built = os.path.join(outdir, exe_name)
+    if rc != 0 or not os.path.exists(built):
+        print("build failed: Nuitka exited %d, %s not found"
+             % (rc, built), file=sys.stderr)
+        sys.exit(1)
+    os.makedirs(DIST, exist_ok=True)
+    exe = os.path.join(DIST, exe_name)
+    shutil.copy2(built, exe)
+    return exe
+
+
+def run_backend(entry, name, opts):
+    if opts.nuitka:
+        return run_nuitka(entry, name, opts.with_db2)
+    return run_pyinstaller(entry, name)
+
+
+def check_backend(opts):
+    if opts.nuitka:
+        check_nuitka()
+    else:
+        check_pyinstaller()
+
+
 # ---- mode 1: the generic, reusable interpreter --------------------------
 
 def package_interpreter(exe_path, version, tag, arch):
@@ -137,13 +238,13 @@ def package_interpreter(exe_path, version, tag, arch):
     return folder, zip_path
 
 
-def build_interpreter():
-    check_pyinstaller()
+def build_interpreter(opts):
+    check_backend(opts)
     version = _version()
     tag, arch = _platform_tag()
     print("Building the pli interpreter %s for %s-%s ..."
          % (version, tag, arch))
-    exe_path = run_pyinstaller(ENTRY, "pli")
+    exe_path = run_backend(ENTRY, "pli", opts)
     folder, zip_path = package_interpreter(exe_path, version, tag, arch)
     print("\nBuilt:")
     print("  " + folder)
@@ -223,8 +324,8 @@ def _generate_program_entry(paths, out_dir):
     return entry_path
 
 
-def build_program(paths, output_name):
-    check_pyinstaller()
+def build_program(paths, output_name, opts):
+    check_backend(opts)
     for p in paths:
         if not os.path.exists(p):
             print("no such file: %s" % p, file=sys.stderr)
@@ -235,7 +336,7 @@ def build_program(paths, output_name):
 
     entry_dir = os.path.join(PYTHONCODE_DIR, name)
     entry = _generate_program_entry(paths, entry_dir)
-    exe_path = run_pyinstaller(entry, name)
+    exe_path = run_backend(entry, name, opts)
     print("\nBuilt: " + exe_path)
 
     print("\nSmoke test (empty stdin, 15s timeout): %s" % exe_path)
@@ -268,15 +369,23 @@ def main():
     ap.add_argument("-o", "--output", default=None,
                     help="output executable name (default: the first "
                          "source file's basename)")
+    ap.add_argument("--nuitka", action="store_true",
+                    help="compile with Nuitka instead of PyInstaller "
+                         "(smaller, faster exe; slow first build)")
+    ap.add_argument("--with-db2", action="store_true",
+                    help="bundle the ibm_db Db2 driver + clidriver "
+                         "(requires --nuitka)")
     args = ap.parse_args()
+    if args.with_db2 and not args.nuitka:
+        ap.error("--with-db2 requires --nuitka")
 
     if args.sources:
-        build_program(args.sources, args.output)
+        build_program(args.sources, args.output, args)
     else:
         if args.output:
             ap.error("-o/--output only applies when compiling a program "
                      "(pass one or more .pli files)")
-        build_interpreter()
+        build_interpreter(args)
 
 
 if __name__ == "__main__":

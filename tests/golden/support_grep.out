@@ -1,0 +1,8 @@
+rc=0
+--- stdout
+
+2                       :                       JOB00124 ABEND S0C7 ABCPROC2
+5                       :                       JOB00127 ABEND S0C4 XYZPROC9
+
+matches for             ABEND                   :                       2
+--- stderr

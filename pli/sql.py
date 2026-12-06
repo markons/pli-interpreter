@@ -50,6 +50,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 import tempfile
 
 from . import nodes as N
@@ -256,6 +257,22 @@ def connect_raw(cfg, name, config_dir, password_prompt):
             conn = _connect_jdbc_kerberos_ssl(cfg, p["host"], p["port"],
                                               p["database"], user)
             return conn, driver
+        # frozen exe (Nuitka/PyInstaller): clidriver is bundled next to
+        # the pli package in the unpacked app directory; register it
+        # BEFORE the first import (a failed extension import isn't
+        # reliably retryable under a frozen loader)
+        for root in (os.path.dirname(os.path.dirname(
+                         os.path.abspath(__file__))),
+                     getattr(sys, "_MEIPASS", None)):
+            if not root:
+                continue
+            home = os.path.join(root, "clidriver")
+            bindir = os.path.join(home, "bin")
+            if os.path.isdir(bindir) and hasattr(os, "add_dll_directory"):
+                os.add_dll_directory(bindir)
+                os.environ["PATH"] = (bindir + os.pathsep +
+                                      os.environ.get("PATH", ""))
+                os.environ.setdefault("IBM_DB_HOME", home)
         try:
             import ibm_db_dbi
         except ImportError as first_err:
@@ -283,7 +300,8 @@ def connect_raw(cfg, name, config_dir, password_prompt):
                 import ibm_db_dbi
             except ImportError as e:
                 raise SQLError("ibm_db is installed but its Db2 "
-                               "client DLLs failed to load: %s" % e)
+                               "client DLLs failed to load: %r (first: %r)"
+                               % (e, first_err))
         dsn = ("DATABASE=%s;HOSTNAME=%s;PORT=%d;PROTOCOL=TCPIP;"
                "UID=%s;" % (p["database"], p["host"], p["port"], user))
         if is_kerberos:

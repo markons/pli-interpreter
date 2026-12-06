@@ -1,0 +1,17 @@
+rc=0
+--- stdout
+PRICE   =                1,234.50
+BALANCE =                   $45.50
+DUE     =                 25CR
+CODE    =               AB123
+PRICE*2 =               2469.0
+
+X        7   Y       42
+
+X=7                     Y=42                    PRICE= 1,234.50;
+
+assembled >             TOTAL:    49            <
+from string:            11                      22
+after GET DATA: X =     1                       Y =                     2
+name:                   AAAABBBB                amount:                 111.25
+--- stderr

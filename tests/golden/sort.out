@@ -1,0 +1,11 @@
+rc=0
+--- stdout
+Before:
+   42   17   93    8   55   21   70    3   66   29
+
+After:
+    3    8   17   21   29   42   55   66   70   93
+
+Sum =  404   Mean =   40.40
+GOTO loop ran           3                       times
+--- stderr

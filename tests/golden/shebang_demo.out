@@ -1,0 +1,4 @@
+rc=0
+--- stdout
+shebang line was skipped, this still runs
+--- stderr

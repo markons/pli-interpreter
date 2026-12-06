@@ -20,8 +20,17 @@ import time
 
 from . import nodes as N
 from .parser import PLIParser, ParseError  # noqa: F401
-from .picture import Picture, PicStr, PictureError
-from .fixeddec import FixedDec, FixedOverflow, SizeError
+from .picture import Picture, PicStr
+from .fixeddec import FixedDec, FixedOverflow
+from .streams import InStream, OutStream, LIST_TABS  # noqa: F401
+from .values import (                                     # noqa: F401
+    PLIError, BitStr,
+    CONDITION_CODES, PLICondition, DISABLED as _DISABLED,
+    PREFIXABLE as _PREFIXABLE, LabelValue, EventValue, Pointer, Area,
+    EntryValue, default_value, to_number, to_string, format_number,
+    to_bits, is_true, convert, unspec_bits, unspec_decode, _DEC_TEXT,
+    operate, unary, compare,
+)
 
 
 def _strip_shebang(source):
@@ -32,16 +41,6 @@ def _strip_shebang(source):
         nl = source.find("\n")
         return source[nl:] if nl >= 0 else ""
     return source
-
-
-class PLIError(Exception):
-    pass
-
-
-class BitStr(str):
-    """A PL/I bit string: '0'/'1' characters."""
-    def __repr__(self):
-        return "'%s'B" % str.__str__(self)
 
 
 # ---- control-flow signals -------------------------------------------------
@@ -60,6 +59,12 @@ class StopSignal(Exception):
     pass
 
 
+class ProgramCancelled(Exception):
+    """Raised before the next statement once Interpreter.cancel_event
+    is set (the IDE's Stop button): stops even a loop doing no I/O.
+    Deliberately NOT a PL/I condition - no ON-unit can intercept it."""
+
+
 class LeaveSignal(Exception):
     def __init__(self, label):
         self.label = label
@@ -68,38 +73,6 @@ class LeaveSignal(Exception):
 class IterateSignal(Exception):
     def __init__(self, label):
         self.label = label
-
-
-# ---- conditions -------------------------------------------------------------
-
-CONDITION_CODES = {
-    "FINISH": 4, "ERROR": 9, "KEY": 50, "ENDFILE": 70, "ENDPAGE": 90,
-    "OVERFLOW": 300, "FIXEDOVERFLOW": 310, "ZERODIVIDE": 320,
-    "UNDERFLOW": 330, "SIZE": 340, "STRINGRANGE": 350,
-    "CONDITION": 500, "SUBSCRIPTRANGE": 520, "CONVERSION": 612,
-    "UNDEFINEDFILE": 80, "RECORD": 20, "TRANSMIT": 40,
-}
-
-
-class PLICondition(Exception):
-    """A PL/I condition (catchable via ON; default action if unhandled)."""
-    def __init__(self, name, msg="", qual=None, char="", source=""):
-        self.name = name.upper()
-        self.qual = qual
-        self.msg = msg
-        self.char = char          # ONCHAR for CONVERSION
-        self.source = source      # ONSOURCE for CONVERSION
-        self.code = CONDITION_CODES.get(self.name, 500)
-        super().__init__(msg or self.name)
-
-
-class LabelValue:
-    """Runtime value of a label constant / LABEL variable."""
-    def __init__(self, name):
-        self.name = name
-
-    def __repr__(self):
-        return "LABEL(%s)" % self.name
 
 
 class LabelConst:
@@ -322,6 +295,7 @@ class Procedure:
         self.start = 0            # first statement index to execute
         self.params = None        # None = use node.params
         self.returns = None       # None = use node.returns
+        self.compiled = None      # Python function (pli.pygen output)
 
 
 class SecondaryEntry(Procedure):
@@ -337,86 +311,6 @@ class FormatDef:
     """A named FORMAT statement, referenced by the R format item."""
     def __init__(self, items):
         self.items = items
-
-
-class EventValue:
-    """An EVENT variable: completion flag + status, backed by a
-    threading.Event for WAIT."""
-    def __init__(self):
-        self.ev = threading.Event()
-        self.status = 0
-
-    @property
-    def complete(self):
-        return self.ev.is_set()
-
-    def __repr__(self):
-        return "EVENT(%s)" % ("complete" if self.complete else "incomplete")
-
-
-class Pointer:
-    """A POINTER value: a reference to an allocated entry (or NULL)."""
-    __slots__ = ("target",)
-
-    def __init__(self, target=None):
-        self.target = target
-
-    def __eq__(self, other):
-        return isinstance(other, Pointer) and self.target is other.target
-
-    def __ne__(self, other):
-        return not self.__eq__(other)
-
-    def __hash__(self):
-        return id(self.target)
-
-    def __repr__(self):
-        return "NULL" if self.target is None else "PTR(%#x)" % id(self.target)
-
-
-class Area:
-    """A logical AREA storage pool: allocations are tracked by identity
-    and a leaf-count budget (this interpreter has no byte-addressable
-    storage, so AREA size/overflow is approximate, not byte-exact)."""
-    def __init__(self, name, capacity=None):
-        self.name = name
-        self.capacity = capacity     # None = unbounded
-        self.used = 0
-        self.live = {}               # id(obj) -> size, for FREE/bookkeeping
-
-    def alloc(self, obj, size):
-        if self.capacity is not None and self.used + size > self.capacity:
-            raise PLICondition("AREA", "AREA %s overflow" % self.name,
-                               qual=self.name)
-        self.used += size
-        self.live[id(obj)] = size
-
-    def free(self, obj):
-        size = self.live.pop(id(obj), None)
-        if size is not None:
-            self.used -= size
-
-
-class EntryValue:
-    """An ENTRY variable's value: a reference to a procedure (or
-    SecondaryEntry), usable as a first-class value and called through
-    the variable that holds it."""
-    __slots__ = ("proc",)
-
-    def __init__(self, proc=None):
-        self.proc = proc
-
-    def __eq__(self, other):
-        return isinstance(other, EntryValue) and self.proc is other.proc
-
-    def __ne__(self, other):
-        return not self.__eq__(other)
-
-    def __hash__(self):
-        return id(self.proc)
-
-    def __repr__(self):
-        return "ENTRY(%s)" % (self.proc.name if self.proc else "NULL")
 
 
 class BasedVar:
@@ -461,6 +355,27 @@ def _contains_isub(node):
     return False
 
 
+def dummy_cell(value, dec_literal=False):
+    """Dummy argument box for a non-reference argument (an expression):
+    attributes derived from the value; `dec_literal` marks a decimal
+    constant (FIXED/FLOAT DECIMAL) vs a computed (BINARY) integer."""
+    if isinstance(value, FixedDec):
+        decl = Decl("FIXED", prec=(value.p, value.q), radix="DEC")
+    elif isinstance(value, (float, complex)):
+        decl = Decl("FLOAT", radix="DEC" if dec_literal else None)
+    elif isinstance(value, int):
+        # a decimal constant is FIXED DECIMAL; an integer computed
+        # from FIXED BINARY operands stays BINARY
+        decl = Decl("FIXED", radix="DEC" if dec_literal else "BIN")
+    elif isinstance(value, BitStr):
+        decl = Decl("BIT", len(value))
+    elif isinstance(value, str):
+        decl = Decl("CHAR", len(value), varying=True)
+    else:
+        decl = Decl("FLOAT")
+    return Variable(value, decl)
+
+
 def _is_dec_literal(node):
     """A decimal constant (optionally signed): FIXED DECIMAL in PL/I."""
     while isinstance(node, N.UnOp) and node.op in ("MINUS", "PLUS", "-", "+"):
@@ -484,10 +399,8 @@ class PLIFile:
         self.index = None         # dict for INDEXED
         self.seq_keys = None      # sequential read position for INDEXED
         self.dirty = False
-        self.column = 0           # PUT column for stream output
-        self.tokens = []          # GET LIST buffer
-        self.in_line = ""         # GET EDIT buffer
-        self.in_pos = 0
+        self.in_stream = None     # InStream while open for GET
+        self.out_stream = None    # OutStream while open for PUT
         self.exclusive = False
         self.regional = False
         self.locks = {}           # key -> owning thread id (EXCLUSIVE)
@@ -516,267 +429,29 @@ class Environment:
         self.vars[name] = entry
 
 
-# ---- value helpers -----------------------------------------------------------
-
-def default_value(decl):
-    if decl.base == "FIXED":
-        return 0
-    if decl.base == "FLOAT":
-        return 0.0
-    if decl.base == "CHAR":
-        return "" if decl.varying else " " * (decl.length or 0)
-    if decl.base == "BIT":
-        return BitStr("0" * (decl.length or 0))
-    if decl.base == "LABEL":
-        return None
-    if decl.base == "POINTER":
-        return Pointer(None)
-    if decl.base == "OFFSET":
-        return Pointer(None)          # OFFSET's EMPTY is POINTER's NULL
-    if decl.base == "AREA":
-        return Area("(unnamed)", decl.length if isinstance(decl.length, int)
-                    else None)
-    if decl.base == "ENTRY":
-        return EntryValue(None)
-    if decl.base == "COMPLEX":
-        return 0j
-    if decl.base == "EVENT":
-        return EventValue()
-    if decl.base == "PIC":
-        return (" " * decl.pic.length if decl.pic.is_char
-                else decl.pic.edit(0))
-    return 0
-
-
-def to_number(v):
-    if isinstance(v, PicStr):
-        return v.num
-    if isinstance(v, BitStr):
-        return int(v, 2) if v else 0
-    if isinstance(v, bool):
-        return int(v)
-    if isinstance(v, (int, float, complex, FixedDec)):
-        return v
-    if isinstance(v, str):
-        s = v.strip()
-        if not s:
-            return 0
-        try:
-            return int(s)
-        except ValueError:
-            try:
-                return float(s)
-            except ValueError:
-                pos = next((i for i, c in enumerate(v)
-                            if c not in "0123456789+-.E "), 0)
-                c = PLICondition("CONVERSION",
-                                 "cannot convert %r to a number" % v,
-                                 char=v[pos] if v else "", source=v)
-                c.char_pos = pos
-                raise c
-    raise PLIError("cannot convert %r to a number" % (v,))
-
-
-def to_string(v):
-    if isinstance(v, BitStr):
-        return str(v)
-    if isinstance(v, str):
-        return v
-    if isinstance(v, LabelValue):
-        return repr(v)
-    return format_number(v)
-
-
-def format_number(v):
-    if isinstance(v, FixedDec):
-        return str(v)
-    if isinstance(v, complex):
-        re_s = format_number(v.real)
-        im_s = format_number(abs(v.imag))
-        return "%s%s%sI" % (re_s, "-" if v.imag < 0 else "+", im_s)
-    if isinstance(v, float):
-        if v == int(v) and abs(v) < 1e15:
-            return str(int(v))
-        return repr(v)
-    return str(v)
-
-
-def to_bits(v):
-    if isinstance(v, BitStr):
-        return v
-    if isinstance(v, str):
-        if any(c not in "01" for c in v):
-            raise PLIError("cannot convert %r to bit" % v)
-        return BitStr(v)
-    n = to_number(v)
-    return BitStr("1") if n != 0 else BitStr("0")
-
-
-def is_true(v):
-    if isinstance(v, BitStr):
-        return "1" in v
-    if isinstance(v, str):
-        return "1" in v and set(v) <= {"0", "1"}
-    return to_number(v) != 0
-
-
-def convert(value, decl):
-    """Convert a value to a declared type on assignment."""
-    if decl is None:
-        return value
-    if decl.base == "FIXED":
-        n = to_number(value)
-        if isinstance(n, complex):
-            n = n.real
-        p, q = decl.prec if decl.prec else (None, 0)
-        if q:
-            # exact FIXED DECIMAL(p,q)
-            try:
-                if isinstance(n, FixedDec):
-                    return n.to_precision(p or 15, q)
-                mant = math.trunc(float(n) * 10 ** q)
-                return FixedDec(mant, p or 15, q).to_precision(p or 15, q)
-            except (SizeError, FixedOverflow) as e:
-                if "SIZE" in _DISABLED:      # (NOSIZE): silent truncation
-                    m = math.trunc(float(n) * 10 ** q)
-                    keep = 10 ** (p or 15)
-                    m = (abs(m) % keep) * (1 if m >= 0 else -1)
-                    return FixedDec(m, p or 15, q)
-                raise PLICondition("SIZE", str(e))
-        i = int(n)  # PL/I fixed assignment truncates toward zero
-        if p is not None and len(str(abs(i))) > p:
-            if "SIZE" in _DISABLED:
-                keep = 10 ** p
-                return (abs(i) % keep) * (1 if i >= 0 else -1)
-            raise PLICondition("SIZE", "%r does not fit FIXED(%d)" % (i, p))
-        return i
-    if decl.base == "FLOAT":
-        n = to_number(value)
-        return n if isinstance(n, complex) else float(n)
-    if decl.base == "COMPLEX":
-        n = to_number(value)
-        return complex(float(n), 0.0) if not isinstance(n, complex) else n
-    if decl.base == "EVENT":
-        if not isinstance(value, EventValue):
-            raise PLIError("cannot assign %r to an EVENT" % (value,))
-        return value
-    if decl.base == "CHAR":
-        s = to_string(value)
-        if decl.length is not None and decl.length != "*":
-            if decl.varying:
-                return s[:decl.length]
-            return s[:decl.length].ljust(decl.length)
-        return s
-    if decl.base == "BIT":
-        b = to_bits(value)
-        if decl.length is not None and decl.length != "*":
-            return BitStr(b[:decl.length].ljust(decl.length, "0"))
-        return b
-    if decl.base == "LABEL":
-        if value is not None and not isinstance(value, LabelValue):
-            raise PLIError("cannot assign %r to a LABEL variable" % (value,))
-        return value
-    if decl.base in ("POINTER", "OFFSET"):
-        if not isinstance(value, Pointer):
-            raise PLIError("cannot assign %r to a %s"
-                           % (value, decl.base))
-        return Pointer(value.target)
-    if decl.base == "AREA":
-        if not isinstance(value, Area):
-            raise PLIError("cannot assign %r to an AREA" % (value,))
-        return value
-    if decl.base == "ENTRY":
-        if not isinstance(value, EntryValue):
-            raise PLIError("cannot assign %r to an ENTRY variable"
-                           % (value,))
-        return EntryValue(value.proc)
-    if decl.base == "PIC":
-        if decl.pic.is_char:
-            checked = decl.pic.validate_char(to_string(value))
-            if checked is None:
-                raise PLICondition("CONVERSION",
-                                   "%r does not match picture %s"
-                                   % (value, decl.pic.spec),
-                                   source=to_string(value))
-            return checked
-        try:
-            return decl.pic.assign(to_number(value))
-        except PictureError as e:
-            raise PLICondition("SIZE", str(e))
-    return value
-
-
-def unspec_bits(v):
-    """Bit representation of a value (UNSPEC builtin)."""
-    import struct
-    if isinstance(v, BitStr):
-        return v
-    if isinstance(v, Pointer):
-        return BitStr(format(id(v.target) & 0xFFFFFFFF, "032b"))
-    if isinstance(v, str):
-        return BitStr("".join(format(ord(c) & 0xFF, "08b") for c in v))
-    if isinstance(v, float):
-        raw = struct.unpack(">Q", struct.pack(">d", v))[0]
-        return BitStr(format(raw, "064b"))
-    if isinstance(v, int):
-        return BitStr(format(v & 0xFFFFFFFF, "032b"))
-    raise PLIError("UNSPEC: unsupported value %r" % (v,))
-
-
-def unspec_decode(bits, decl):
-    """Inverse of UNSPEC for the pseudo-variable UNSPEC(x) = bits."""
-    import struct
-    s = str(bits)
-    if decl is None or decl.base == "BIT":
-        return BitStr(s)
-    if decl.base == "FIXED":
-        if not s:
-            return 0
-        x = int(s, 2)
-        if s[0] == "1" and len(s) >= 32:
-            x -= 1 << len(s)
-        return x
-    if decl.base == "FLOAT":
-        raw = int(s.ljust(64, "0")[:64], 2)
-        return struct.unpack(">d", struct.pack(">Q", raw))[0]
-    if decl.base in ("CHAR", "PIC"):
-        chars = [chr(int(s[i:i + 8].ljust(8, "0"), 2))
-                 for i in range(0, len(s), 8)]
-        return "".join(chars)
-    raise PLIError("UNSPEC pseudo-variable: unsupported target type")
-
-
-# conditions currently disabled by (NOxxx): prefixes.  SIZE disabled =
-# silent truncation; STRINGRANGE disabled = SUBSTR clamps its arguments.
-# (SUBSCRIPTRANGE stays always-checked: wild stores are never allowed.)
-_DISABLED = set()
-_PREFIXABLE = {"SIZE", "STRINGRANGE", "SUBSCRIPTRANGE", "ZERODIVIDE",
-               "FIXEDOVERFLOW", "OVERFLOW", "UNDERFLOW", "CONVERSION",
-               "CHECK"}
-
-LIST_TABS = 24  # PUT LIST tab stop interval (columns 1, 25, 49, ...)
 
 
 # ---- the interpreter -----------------------------------------------------------
 
 class Interpreter:
     def __init__(self, stdin=None, stdout=None, parm=""):
-        self.stdin = stdin or sys.stdin
-        self.stdout = stdout or sys.stdout
+        self.io_lock = threading.RLock()
+        # STREAM I/O: each stream owns its cursor; `inp`/`out` point at
+        # the stream the current GET/PUT addresses (SYSIN/SYSPRINT,
+        # a FILE's, or a GET/PUT STRING's)
+        self.sysin = InStream(stdin or sys.stdin, "SYSIN")
+        self.sysprint = OutStream(stdout or sys.stdout, "SYSPRINT",
+                                  paged=True, lock=self.io_lock)
+        self.inp, self.out = self.sysin, self.sysprint
+        self.sysin.before_read = self._flush_out
+        self.sysprint.on_endpage = self._endpage
         self.parm = parm         # runtime PARM string for OPTIONS(MAIN)'s
                                   # optional CHAR VARYING parameter
-        self.column = 0          # current output column (0-based)
-        self.input_tokens = []   # pending GET LIST tokens
         self.parser = PLIParser()
         self.cond_frames = []    # ON-unit frames, one per proc/begin activation
         self.isub_stack = []     # subscripts feeding 1SUB.. (iSUB defining)
         self.current_cond = None # last raised condition (ONCODE etc.)
-        self.string_input = False  # GET STRING in progress
-        self.copy_input = False    # GET ... COPY echo
-        self.in_line = ""        # raw line buffer for GET EDIT
-        self.in_pos = 0
         self.tasks = []          # attached task threads
-        self.io_lock = threading.RLock()
         self.sqlrt = None        # lazy SqlRuntime (EXEC SQL support)
         self.global_env = None
         self.include_dir = "."
@@ -784,11 +459,65 @@ class Interpreter:
         self.proc_stack = []     # names of active procedures (ONLOC)
         self.checked = set()     # variables under (CHECK(...)): prefixes
         self.area_of = {}        # id(allocated obj) -> owning Area
-        self.page_size = 60      # SYSPRINT PAGESIZE
-        self.line_no = 1         # current line on the page (LINENO)
         self.last_count = 0      # items moved by last GET/PUT (COUNT)
         self.dlirt = None        # lazy DLIBridge (CALL PLITDLI support)
         self.dli_status = ""     # status of the last CALL PLITDLI
+        self.cancel_event = None # threading.Event: set => stop the run
+
+    # read-only views of the current streams (older callers / pygen)
+    @property
+    def stdout(self):
+        return self.out.handle
+
+    @property
+    def stdin(self):
+        return self.inp.handle
+
+    @property
+    def column(self):
+        return self.out.column
+
+    # SYSPRINT's page counters (LINENO, OPEN ... PAGESIZE, ENDPAGE default)
+    @property
+    def line_no(self):
+        return self.sysprint.line_no
+
+    @line_no.setter
+    def line_no(self, n):
+        self.sysprint.line_no = n
+
+    @property
+    def page_size(self):
+        return self.sysprint.page_size
+
+    @page_size.setter
+    def page_size(self, n):
+        self.sysprint.page_size = n
+
+    def _flush_out(self):
+        self.out.flush()
+
+    def _endpage(self, stream):
+        if self._has_handler("ENDPAGE", stream.name):
+            self.dispatch_condition(PLICondition(
+                "ENDPAGE", "page overflow", qual=stream.name))
+
+    def _file_out(self, f):
+        if f.out_stream is None or f.out_stream.handle is not f.handle:
+            f.out_stream = OutStream(f.handle, f.name, paged=f.print_file,
+                                     lock=self.io_lock)
+        f.out_stream.on_endpage = self._endpage
+        return f.out_stream
+
+    def _file_in(self, f):
+        if f.in_stream is None or f.in_stream.handle is not f.handle:
+            f.in_stream = InStream(f.handle, f.name)
+        f.in_stream.before_read = self._flush_out
+        return f.in_stream
+
+    def _echo_copy(self, line):
+        self._flush_line()
+        self._write(line)
 
     def password_prompt(self, prompt):
         """Ask the user for a database password; the IDE overrides this."""
@@ -807,13 +536,35 @@ class Interpreter:
         """Run a program built from several separately-compiled source
         units (external procedures); the first unit's directory is the
         search base for %INCLUDE members and pli_dbc.json."""
-        from .preproc import preprocess
         self.include_dir = sources[0][1] if sources else "."
+        program = self.parse_sources(sources)
+        self.run_program(program)
+
+    def parse_sources(self, sources):
+        """Preprocess + parse separately-compiled units into one
+        top-level statement list."""
         program = []
         for source, incdir in sources:
-            source = _strip_shebang(source)
-            expanded = preprocess(source, incdir)
-            program.extend(self.parser.parse(expanded) or [])
+            program.extend(self.parse_expanded(
+                self.expand_source(source, incdir)))
+        return program
+
+    def expand_source(self, source, incdir):
+        """Preprocess one unit.  The %INCLUDE DB2 fallback asks for its
+        password through self.password_prompt, so the IDE's dialog (it
+        replaces password_prompt on the instance) is used at run time
+        too, not only on the IDE's separate compile pass."""
+        from .preproc import preprocess
+        return preprocess(_strip_shebang(source), incdir,
+                          password_prompt=self.password_prompt)
+
+    def parse_expanded(self, expanded):
+        return self.parser.parse(expanded) or []
+
+    def run_program(self, program, compiled=None):
+        """Run a parsed program.  `compiled` maps top-level procedure
+        names to Python functions generated by pli.pygen; those
+        procedures run as compiled code instead of being interpreted."""
         genv = Environment()
         self.global_env = genv
         main = None
@@ -821,6 +572,8 @@ class Interpreter:
             if isinstance(stmt, N.Labeled) and isinstance(self._unlabel(stmt), N.ProcDef):
                 name, proc = self._proc_of(stmt)
                 self._register_proc(name, proc, genv)
+                if compiled and name in compiled:
+                    genv.vars[name].compiled = compiled[name]
                 opts = [o.upper() for o in proc.options]
                 if "MAIN" in opts or main is None:
                     main = genv.vars[name]
@@ -848,18 +601,29 @@ class Interpreter:
             pass
         except PLICondition as c:
             self._flush_line()
-            if self.sqlrt is not None:
-                self.sqlrt.close_all(commit=False)
+            self._close_runtimes(commit=False)
             raise PLIError("unhandled condition %s: %s" % (c.name, c.msg))
         except (PLIError, Exception):
-            if self.sqlrt is not None:
-                self.sqlrt.close_all(commit=False)
+            self._close_runtimes(commit=False)
             raise
         for t in self.tasks:      # let attached tasks finish
             t.join(timeout=10)
-        if self.sqlrt is not None:      # normal end: commit (IBM behaviour)
-            self.sqlrt.close_all(commit=True)
+        self._close_runtimes(commit=True)   # normal end: commit (IBM)
         self._flush_line()
+
+    def _close_runtimes(self, commit):
+        """Close the lazily opened external connections: SQL (commit on
+        a normal end, rollback otherwise) and the DL/I IRIS connection."""
+        if self.sqlrt is not None:
+            self.sqlrt.close_all(commit=commit)
+        if self.dlirt is not None:
+            conn = getattr(self.dlirt, "conn", None)
+            self.dlirt = None
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:          # already closed / driver quirk
+                    pass
 
     def _unlabel(self, stmt):
         while isinstance(stmt, N.Labeled):
@@ -873,6 +637,8 @@ class Interpreter:
     # -- procedures ---------------------------------------------------------
 
     def call_procedure(self, proc, arg_cells):
+        if proc.compiled is not None:
+            return proc.compiled(arg_cells)
         node = proc.node
         params = proc.params if proc.params is not None else node.params
         returns = proc.returns if proc.returns is not None else node.returns
@@ -1014,6 +780,8 @@ class Interpreter:
         raise PLIError(cond.msg or "ERROR condition")
 
     def exec_stmt(self, stmt, env, loop_label=None):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise ProgramCancelled("stopped by user")
         method = getattr(self, "exec_" + stmt.kind, None)
         if method is None:
             raise PLIError("line %d: cannot execute %s" % (stmt.lineno, stmt.kind))
@@ -1592,8 +1360,13 @@ class Interpreter:
             proc = entry.value.proc if isinstance(entry.value, EntryValue) \
                 else None
             if proc is None:
-                raise PLIError("line %d: %s: uninitialized ENTRY variable"
-                               % (lineno, ctx_name))
+                # e.g. DCL X ENTRY EXTERNAL; with no unit providing X:
+                # calling it raises ERROR (catchable by ON ERROR, as the
+                # CCVS IC222A test expects); unhandled, ERROR's default
+                # action ends the program with this same message
+                raise PLICondition("ERROR",
+                                   "line %d: %s: uninitialized ENTRY "
+                                   "variable" % (lineno, ctx_name))
             return proc
         return entry
 
@@ -1615,14 +1388,7 @@ class Interpreter:
         self._flush_line()
         self._write(text + "\n")
         if stmt.reply is not None:
-            self.stdout.flush()
-            line = self.stdin.readline()
-            if not line:
-                raise PLICondition("ENDFILE", "end of input on REPLY",
-                                   qual="SYSIN")
-            self.assign_target(stmt.reply,
-                               line.lstrip(chr(0xFEFF)).rstrip("\r\n"),
-                               env)
+            self.assign_target(stmt.reply, self.inp.read_line("REPLY"), env)
 
     def assign_target(self, node, value, env):
         if isinstance(node, N.Member):
@@ -1882,8 +1648,14 @@ class Interpreter:
         sub.cond_frames = []
         sub.isub_stack = []
         sub.current_cond = None
-        sub.column = 0
+        sub.sysprint = sub.out = self.sysprint.fork()
+        sub.sysprint.on_endpage = sub._endpage
         sub.tasks = []
+        # per-task copies: both threads push/pop proc_stack (ONLOC) and
+        # edit checked (CHECK prefixes); sharing the parent's objects
+        # interleaved them.  The task starts from the parent's state.
+        sub.proc_stack = list(self.proc_stack)
+        sub.checked = set(self.checked)
 
         def body():
             try:
@@ -1913,9 +1685,10 @@ class Interpreter:
         ignored: this interpreter talks to exactly one database / PCB."""
         if self.dlirt is None:
             from .dli_preproc import DLIBridge, IRISDLI, connect
-            _conn, db = connect()
+            conn, db = connect()
             global_name = os.environ.get("PLI_DLI_GLOBAL", "^CUSTOMER")
             self.dlirt = DLIBridge(IRISDLI(db, global_name))
+            self.dlirt.conn = conn        # closed by _close_runtimes
         cells = [self._arg_cell(a, env) for a in stmt.args]
         if len(cells) < 4:
             raise PLIError(
@@ -1975,24 +1748,7 @@ class Interpreter:
             entry = base.members.get(arg.name) or base.find(arg.name)
             if isinstance(entry, (Variable, PLIArray, PLIStructure)):
                 return entry                     # by reference
-        value = self.eval(arg, env)
-        if isinstance(value, FixedDec):
-            decl = Decl("FIXED", prec=(value.p, value.q), radix="DEC")
-        elif isinstance(value, (float, complex)):
-            decl = Decl("FLOAT", radix="DEC" if _is_dec_literal(arg)
-                        else None)
-        elif isinstance(value, int):
-            # a decimal constant is FIXED DECIMAL; an integer computed
-            # from FIXED BINARY operands stays BINARY
-            decl = Decl("FIXED", radix="DEC" if _is_dec_literal(arg)
-                        else "BIN")
-        elif isinstance(value, BitStr):
-            decl = Decl("BIT", len(value))
-        elif isinstance(value, str):
-            decl = Decl("CHAR", len(value), varying=True)
-        else:
-            decl = Decl("FLOAT")
-        return Variable(value, decl)
+        return dummy_cell(self.eval(arg, env), _is_dec_literal(arg))
 
     def exec_If(self, stmt, env):
         if is_true(self.eval(stmt.cond, env)):
@@ -2107,7 +1863,7 @@ class Interpreter:
                 if subject is None:
                     hit = is_true(v)
                 else:
-                    hit = is_true(self._compare("EQ", subject, v))
+                    hit = is_true(compare("EQ", subject, v))
                 if hit:
                     self.exec_stmt(body, env)
                     return
@@ -2183,35 +1939,13 @@ class Interpreter:
     # -- PUT / GET ---------------------------------------------------------
 
     def _write(self, text):
-        with self.io_lock:
-            self.stdout.write(text)
-        self.line_no += text.count("\n")
-        nl = text.rfind("\n")
-        if nl >= 0:
-            self.column = len(text) - nl - 1
-        else:
-            self.column += len(text)
+        self.out.write(text)
 
     def _newline(self, n=1):
-        for _ in range(max(1, n)):
-            self._write("\n")
-            if self.line_no > self.page_size and \
-                    not getattr(self, "_in_endpage", False):
-                self.line_no = 1          # new page either way
-                if self._has_handler("ENDPAGE", "SYSPRINT"):
-                    # dispatch inline: the interrupted PUT resumes right
-                    # here after the ON-unit returns (F semantics)
-                    self._in_endpage = True
-                    try:
-                        self.dispatch_condition(
-                            PLICondition("ENDPAGE", "page overflow",
-                                         qual="SYSPRINT"))
-                    finally:
-                        self._in_endpage = False
+        self.out.newline(n)
 
     def _flush_line(self):
-        if self.column > 0:
-            self._write("\n")
+        self.out.flush_line()
 
     def exec_Put(self, stmt, env):
         fname = next((c[1] for c in stmt.clauses if c[0] == "FILE"), None)
@@ -2220,27 +1954,25 @@ class Interpreter:
             self._open_file(f, f.mode or "OUTPUT")
             if not f.handle:
                 raise PLIError("PUT FILE(%s): not a stream file" % fname)
-            saved_out, saved_col = self.stdout, self.column
-            self.stdout, self.column = f.handle, f.column
+            saved, self.out = self.out, self._file_out(f)
             try:
                 self._put_clauses(
                     [c for c in stmt.clauses if c[0] != "FILE"], env)
             finally:
-                f.column = self.column
-                self.stdout, self.column = saved_out, saved_col
+                self.out = saved
             return
         string_target = next((c[1] for c in stmt.clauses if c[0] == "STRING"),
                              None)
         if string_target is not None:
             import io
-            saved_out, saved_col = self.stdout, self.column
-            self.stdout, self.column = io.StringIO(), 0
+            saved = self.out
+            self.out = OutStream(io.StringIO(), "STRING", lock=self.io_lock)
             try:
                 self._put_clauses(
                     [c for c in stmt.clauses if c[0] != "STRING"], env)
-                text = self.stdout.getvalue()
+                text = self.out.handle.getvalue()
             finally:
-                self.stdout, self.column = saved_out, saved_col
+                self.out = saved
             self.assign_target(string_target, text, env)
             return
         self._put_clauses(stmt.clauses, env)
@@ -2262,8 +1994,7 @@ class Interpreter:
         for clause in clauses:
             kind = clause[0]
             if kind == "PAGE":
-                self._flush_line()
-                self.line_no = 1              # new page
+                self.out.new_page()
             elif kind == "SKIP":
                 n = (int(to_number(self.eval(clause[1], env)))
                      if clause[1] is not None else 1)
@@ -2278,19 +2009,7 @@ class Interpreter:
                     else:
                         values = [v]
                     for v in values:
-                        if isinstance(v, BitStr):
-                            text = "'%s'B" % v
-                        elif isinstance(v, str):
-                            text = v
-                        elif isinstance(v, (LabelValue, Pointer)):
-                            text = repr(v)
-                        else:
-                            text = format_number(v)
-                        if wrote_data or self.column > 0:
-                            pad = LIST_TABS - (self.column % LIST_TABS)
-                            self._write(" " * pad)
-                        self._write(text)
-                        wrote_data = True
+                        wrote_data = self._put_list_scalar(v, wrote_data)
             elif kind == "EDIT":
                 self._put_edit(clause[1], clause[2], env)
                 wrote_data = True
@@ -2307,11 +2026,35 @@ class Interpreter:
                                           else str(val))
                     if k == len(pairs) - 1:
                         text += ";"
-                    if wrote_data or self.column > 0:
-                        pad = LIST_TABS - (self.column % LIST_TABS)
-                        self._write(" " * pad)
+                    self.out.tab(wrote_data)
                     self._write(text)
                     wrote_data = True
+
+    def put_list_value(self, v, wrote_data):
+        """PUT LIST of one evaluated data item (aggregates expand);
+        returns the updated wrote-data flag (shared with pygen)."""
+        if isinstance(v, (PLIStructure, PLIStructArray)):
+            values = list(v.leaf_values())
+        elif isinstance(v, PLIArray):
+            values = list(v.data)
+        else:
+            values = [v]
+        for x in values:
+            wrote_data = self._put_list_scalar(x, wrote_data)
+        return wrote_data
+
+    def _put_list_scalar(self, v, wrote_data):
+        if isinstance(v, BitStr):
+            text = "'%s'B" % v
+        elif isinstance(v, str):
+            text = v
+        elif isinstance(v, (LabelValue, Pointer)):
+            text = repr(v)
+        else:
+            text = format_number(v)
+        self.out.tab(wrote_data)
+        self._write(text)
+        return True
 
     def _data_pairs(self, refs, env):
         """(name, value) pairs for PUT DATA."""
@@ -2396,11 +2139,15 @@ class Interpreter:
         return out
 
     def _put_edit(self, items, formats, env):
+        self.put_edit_values([self.eval(item, env) for item in items],
+                             formats, env)
+
+    def put_edit_values(self, items, formats, env):
+        """PUT EDIT of evaluated data items (shared with pygen)."""
         formats = self._expand_formats(formats, env)
         fi = 0
         values = []
-        for item in items:
-            v = self.eval(item, env)
+        for v in items:
             # a whole array is a list of data items, one format each
             values.extend(v.data if isinstance(v, PLIArray) else [v])
         for value in values:
@@ -2412,9 +2159,9 @@ class Interpreter:
                     self._write(" " * int(to_number(args[0])))
                 elif name in ("COL", "COLUMN"):
                     col = int(to_number(args[0])) - 1
-                    if col < self.column:
+                    if col < self.out.column:
                         self._newline()
-                    self._write(" " * (col - self.column))
+                    self._write(" " * (col - self.out.column))
                 elif name == "SKIP":
                     self._newline(int(to_number(args[0])) if args else 1)
                 else:
@@ -2456,10 +2203,7 @@ class Interpreter:
             self._open_file(f, f.mode or "INPUT")
             if not f.handle:
                 raise PLIError("GET FILE(%s): not a stream file" % fname)
-            saved = (self.stdin, self.input_tokens, self.in_line, self.in_pos)
-            self.stdin = f.handle
-            self.input_tokens, self.in_line, self.in_pos = \
-                f.tokens, f.in_line, f.in_pos
+            saved, self.inp = self.inp, self._file_in(f)
             try:
                 self._get_clauses(
                     [c for c in stmt.clauses if c[0] != "FILE"], env)
@@ -2468,10 +2212,7 @@ class Interpreter:
                     c.qual = fname
                 raise
             finally:
-                f.tokens, f.in_line, f.in_pos = \
-                    self.input_tokens, self.in_line, self.in_pos
-                (self.stdin, self.input_tokens,
-                 self.in_line, self.in_pos) = saved
+                self.inp = saved
             return
         self._get_clauses(stmt.clauses, env)
 
@@ -2481,12 +2222,7 @@ class Interpreter:
                           None)
         if string_src is not None:
             text = to_string(self.eval(string_src, env))
-            saved = (self.input_tokens, self.string_input,
-                     self.in_line, self.in_pos)
-            self.input_tokens = [t for t in
-                                 text.replace(",", " ").split() if t]
-            self.in_line, self.in_pos = text, 0
-            self.string_input = True
+            saved, self.inp = self.inp, InStream.from_string(text)
             try:
                 for clause in stmt.clauses:
                     if clause[0] == "LIST":
@@ -2495,17 +2231,16 @@ class Interpreter:
                     elif clause[0] == "EDIT":
                         self._get_edit(clause[1], clause[2], env)
             finally:
-                (self.input_tokens, self.string_input,
-                 self.in_line, self.in_pos) = saved
+                self.inp = saved
             return
-        self.copy_input = any(c[0] == "COPY" for c in clauses)
+        if any(c[0] == "COPY" for c in clauses):
+            self.inp.echo = self._echo_copy
         n_items = sum(len(c[1]) for c in clauses
                       if c[0] in ("LIST", "EDIT") and c[1])
         try:
             for clause in stmt.clauses:
                 if clause[0] == "SKIP":
-                    self.input_tokens = []
-                    self.in_line, self.in_pos = "", 0
+                    self.inp.skip()
                 elif clause[0] == "LIST":
                     for ref in clause[1]:
                         self.assign_target(ref, self._next_input(), env)
@@ -2514,22 +2249,14 @@ class Interpreter:
                 elif clause[0] == "EDIT":
                     self._get_edit(clause[1], clause[2], env)
         finally:
-            self.copy_input = False
+            self.inp.echo = None
             if n_items:               # COUNT reflects the completed GET
                 self.last_count = n_items
 
     def _get_data(self, env):
         """GET DATA: read NAME=value pairs terminated by a semicolon."""
         import re
-        text = ""
-        while ";" not in text:
-            self.stdout.flush()
-            line = self.stdin.readline()
-            if not line:
-                raise PLICondition("ENDFILE", "end of file in GET DATA",
-                                   qual="SYSIN")
-            text += line.lstrip(chr(0xFEFF))
-        text = text[:text.index(";")]
+        text = self.inp.read_data_text()
         pat = (r"([A-Za-z_$#@][A-Za-z0-9_$#@.]*)\s*"
                r"(?:\(([^)]*)\))?\s*=\s*('(?:[^']|'')*'|[^,\s]+)")
         for m in re.finditer(pat, text):
@@ -2566,32 +2293,7 @@ class Interpreter:
 
     def _read_chars(self, n):
         """Read exactly n characters from the input stream (GET EDIT)."""
-        out = []
-        got = 0
-        while got < n:
-            if self.in_pos >= len(self.in_line):
-                if self.string_input:
-                    raise PLICondition("ERROR",
-                                       "GET STRING: source string "
-                                       "exhausted")
-                self.stdout.flush()
-                line = self.stdin.readline()
-                if not line:
-                    raise PLICondition("ENDFILE",
-                                       "end of input file on GET EDIT",
-                                       qual="SYSIN")
-                if self.copy_input:
-                    self._flush_line()
-                    self._write(line if line.endswith("\n")
-                                else line + "\n")
-                self.in_line = line.lstrip(chr(0xFEFF)).rstrip("\r\n")
-                self.in_pos = 0
-                continue
-            take = min(n - got, len(self.in_line) - self.in_pos)
-            out.append(self.in_line[self.in_pos:self.in_pos + take])
-            self.in_pos += take
-            got += take
-        return "".join(out)
+        return self.inp.read_chars(n)
 
     def _get_edit(self, refs, formats, env):
         formats = self._expand_formats(formats, env)
@@ -2604,13 +2306,9 @@ class Interpreter:
                 if name == "X":
                     self._read_chars(int(to_number(args[0])))
                 elif name in ("COL", "COLUMN"):
-                    col = int(to_number(args[0])) - 1
-                    if self.in_pos > col:
-                        self.in_line, self.in_pos = "", 0
-                    if self.in_pos < col:
-                        self._read_chars(col - self.in_pos)
+                    self.inp.skip_to(int(to_number(args[0])) - 1)
                 elif name == "SKIP":
-                    self.in_line, self.in_pos = "", 0
+                    self.inp.drop_line()
                 else:
                     break
                 fi += 1
@@ -2637,26 +2335,20 @@ class Interpreter:
             fi += 1
 
     def _next_input(self):
-        if self.string_input and not self.input_tokens:
-            raise PLICondition("ERROR", "GET STRING: source string exhausted")
-        while not self.input_tokens:
-            self.stdout.flush()
-            line = self.stdin.readline()
-            if not line:
-                raise PLICondition("ENDFILE", "end of input file on GET",
-                                   qual="SYSIN")
-            line = line.lstrip(chr(0xFEFF))  # BOM from Windows pipes
-            if self.copy_input:              # GET ... COPY: echo input
-                self._flush_line()
-                self._write(line if line.endswith("\n") else line + "\n")
-            self.input_tokens = [t for t in
-                                 line.replace(",", " ").split() if t]
-        tok = self.input_tokens.pop(0)
+        tok = self.inp.next_token()
         if tok.startswith("'") and tok.endswith("'") and len(tok) >= 2:
             return tok[1:-1]
         try:
             return int(tok)
         except ValueError:
+            if "." in tok and _DEC_TEXT.match(tok):
+                # a decimal constant: exact FIXED DECIMAL, as the lexer
+                # does for source literals (float lost a unit: 0.29 ->
+                # 0.28 when assigned to FIXED DEC(p,2))
+                try:
+                    return FixedDec.from_literal(tok)
+                except FixedOverflow:
+                    pass                 # > 15 digits: float below
             try:
                 return float(tok)
             except ValueError:
@@ -3050,7 +2742,7 @@ class Interpreter:
         if f.handle is not None:
             f.handle.close()
             f.handle = None
-        f.tokens, f.in_line, f.in_pos, f.column = [], "", 0, 0
+        f.in_stream = f.out_stream = None
 
     def exec_IOStmt(self, stmt, env):
         opts = dict((k.upper(), v) for k, v in stmt.opts)
@@ -3348,14 +3040,19 @@ class Interpreter:
         return self._eval_entry(entry, node, env)
 
     def eval_UnOp(self, node, env):
-        v = self.eval(node.operand, env)
-        if isinstance(v, PLIArray) and node.op in ("MINUS", "PLUS"):
+        return self.unop_value(node.op, self.eval(node.operand, env))
+
+    def unop_value(self, op, v):
+        """Unary operator on an evaluated operand (shared with pygen):
+        broadcasts MINUS/PLUS over arrays and structures, scalars go
+        to values.unary."""
+        if isinstance(v, PLIArray) and op in ("MINUS", "PLUS"):
             out = PLIArray(v.bounds, v.decl)
-            sign = -1 if node.op == "MINUS" else 1
+            sign = -1 if op == "MINUS" else 1
             out.data = [sign * to_number(x) for x in v.data]
             return out
-        if isinstance(v, PLIStructure) and node.op in ("MINUS", "PLUS"):
-            sign = -1 if node.op == "MINUS" else 1
+        if isinstance(v, PLIStructure) and op in ("MINUS", "PLUS"):
+            sign = -1 if op == "MINUS" else 1
             out = self._clone_struct_shape(v)
             for leaf, src in zip(out.leaves(), v.leaves()):
                 if isinstance(leaf, PLIArray):
@@ -3363,65 +3060,32 @@ class Interpreter:
                 else:
                     leaf.value = sign * to_number(src.value)
             return out
-        if node.op == "MINUS":
-            return -to_number(v)
-        if node.op == "PLUS":
-            return +to_number(v)
-        if node.op == "NOT":
-            b = to_bits(v) if isinstance(v, (str, BitStr)) else to_bits(v)
-            return BitStr("".join("1" if c == "0" else "0" for c in b)) \
-                if b else BitStr("1" if not is_true(v) else "0")
-        raise PLIError("unknown unary op %s" % node.op)
+        return unary(op, v)
 
     def eval_BinOp(self, node, env):
-        op = node.op
-        left = self.eval(node.left, env)
-        right = self.eval(node.right, env)
+        return self.binop_value(node.op, self.eval(node.left, env),
+                                self.eval(node.right, env), node)
+
+    def binop_value(self, op, left, right, node):
+        """Binary operator on evaluated operands (shared with pygen):
+        broadcasts over arrays and structures, scalars go to
+        values.operate.  `node` supplies the line number for condition
+        messages."""
+        tl, tr = type(left), type(right)
+        if (tl is int or tl is float) and (tr is int or tr is float):
+            # hot path, inlined (values.operate starts with the same test)
+            if op == "PLUS":
+                return left + right
+            if op == "MINUS":
+                return left - right
+            if op == "STAR":
+                return left * right
+            return operate(op, left, right, node.lineno)
         if isinstance(left, PLIStructure) or isinstance(right, PLIStructure):
             return self._struct_binop(op, left, right, node)
         if isinstance(left, PLIArray) or isinstance(right, PLIArray):
             return self._array_binop(op, left, right, node)
-        if op in ("AND", "OR"):
-            return self._bitop(op, left, right)
-        if op == "CONCAT":
-            if isinstance(left, BitStr) and isinstance(right, BitStr):
-                return BitStr(str(left) + str(right))
-            return to_string(left) + to_string(right)
-        if op in ("EQ", "NE", "LT", "LE", "GT", "GE"):
-            return self._compare(op, left, right)
-        a, b = to_number(left), to_number(right)
-        # FIXED DECIMAL mixes with float/complex as floating-point
-        if isinstance(a, FixedDec) and isinstance(b, (float, complex)):
-            a = float(a)
-        if isinstance(b, FixedDec) and isinstance(a, (float, complex)):
-            b = float(b)
-        try:
-            if op == "PLUS":
-                return a + b
-            if op == "MINUS":
-                return a - b
-            if op == "STAR":
-                return a * b
-            if op == "SLASH":
-                if b == 0:
-                    raise PLICondition("ZERODIVIDE",
-                                       "line %d: division by zero"
-                                       % node.lineno)
-                r = a / b
-                return int(r) if isinstance(a, int) and isinstance(b, int) \
-                    and a % b == 0 else r
-            if op == "POW":
-                r = a ** b
-                if isinstance(a, int) and isinstance(b, int) and b >= 0:
-                    return int(r)
-                return r
-        except FixedOverflow as e:
-            raise PLICondition("FIXEDOVERFLOW",
-                               "line %d: %s" % (node.lineno, e))
-        except ZeroDivisionError:
-            raise PLICondition("ZERODIVIDE",
-                               "line %d: division by zero" % node.lineno)
-        raise PLIError("unknown operator %s" % op)
+        return operate(op, left, right, node.lineno)
 
     def _clone_struct_shape(self, model):
         """A fresh PLIStructure with the same member names/nesting as
@@ -3448,12 +3112,12 @@ class Interpreter:
         rs = right if isinstance(right, PLIStructure) else None
         lleaves = list(ls.leaves()) if ls is not None else None
         rleaves = list(rs.leaves()) if rs is not None else None
-        if lleaves is not None and rleaves is not None and \
-                len(lleaves) != len(rleaves):
+        if lleaves is not None and rleaves is not None and                 len(lleaves) != len(rleaves):
             raise PLIError("line %d: structure operands have different "
                            "shapes" % node.lineno)
         out = self._clone_struct_shape(ls or rs)
         outleaves = list(out.leaves())
+        ln = node.lineno
         for i, leaf in enumerate(outleaves):
             a = lleaves[i] if lleaves is not None else left
             b = rleaves[i] if rleaves is not None else right
@@ -3461,15 +3125,13 @@ class Interpreter:
                 av = a if isinstance(a, PLIArray) else None
                 bv = b if isinstance(b, PLIArray) else None
                 for k in range(len(leaf.data)):
-                    x = av.data[k] if av is not None else \
-                        (a.value if isinstance(a, Variable) else a)
-                    y = bv.data[k] if bv is not None else \
-                        (b.value if isinstance(b, Variable) else b)
-                    leaf.data[k] = self._apply_scalar_op(op, x, y, node)
+                    x = av.data[k] if av is not None else                         (a.value if isinstance(a, Variable) else a)
+                    y = bv.data[k] if bv is not None else                         (b.value if isinstance(b, Variable) else b)
+                    leaf.data[k] = operate(op, x, y, ln)
             else:
                 av = a.value if isinstance(a, Variable) else a
                 bv = b.value if isinstance(b, Variable) else b
-                leaf.value = self._apply_scalar_op(op, av, bv, node)
+                leaf.value = operate(op, av, bv, ln)
         return out
 
     def _array_binop(self, op, left, right, node):
@@ -3481,91 +3143,16 @@ class Interpreter:
                            % (node.lineno, node.op))
         la = left if isinstance(left, PLIArray) else None
         ra = right if isinstance(right, PLIArray) else None
-        if la is not None and ra is not None and \
-                len(la.data) != len(ra.data):
+        if la is not None and ra is not None and                 len(la.data) != len(ra.data):
             raise PLIError("line %d: array extents differ" % node.lineno)
         model = la if la is not None else ra
         out = PLIArray(model.bounds, model.decl)
+        ln = node.lineno
         for i in range(len(model.data)):
             a = la.data[i] if la is not None else left
             b = ra.data[i] if ra is not None else right
-            out.data[i] = self._apply_scalar_op(op, a, b, node)
+            out.data[i] = operate(op, a, b, ln)
         return out
-
-    def _apply_scalar_op(self, op, left, right, node):
-        if op == "CONCAT":
-            if isinstance(left, BitStr) and isinstance(right, BitStr):
-                return BitStr(str(left) + str(right))
-            return to_string(left) + to_string(right)
-        a, b = to_number(left), to_number(right)
-        if isinstance(a, FixedDec) and isinstance(b, (float, complex)):
-            a = float(a)
-        if isinstance(b, FixedDec) and isinstance(a, (float, complex)):
-            b = float(b)
-        try:
-            if op == "PLUS":
-                return a + b
-            if op == "MINUS":
-                return a - b
-            if op == "STAR":
-                return a * b
-            if op == "SLASH":
-                if b == 0:
-                    raise PLICondition("ZERODIVIDE",
-                                       "line %d: division by zero"
-                                       % node.lineno)
-                r = a / b
-                return int(r) if isinstance(a, int) and isinstance(b, int) \
-                    and a % b == 0 else r
-            if op == "POW":
-                r = a ** b
-                if isinstance(a, int) and isinstance(b, int) and b >= 0:
-                    return int(r)
-                return r
-        except FixedOverflow as e:
-            raise PLICondition("FIXEDOVERFLOW",
-                               "line %d: %s" % (node.lineno, e))
-        except ZeroDivisionError:
-            raise PLICondition("ZERODIVIDE",
-                               "line %d: division by zero" % node.lineno)
-        raise PLIError("unknown operator %s" % op)
-
-    def _compare(self, op, left, right):
-        if isinstance(left, Pointer) or isinstance(right, Pointer):
-            if op not in ("EQ", "NE"):
-                raise PLIError("pointers only compare with = and ^=")
-            eq = left == right
-            return BitStr("1" if (eq if op == "EQ" else not eq) else "0")
-        if isinstance(left, str) and isinstance(right, str) \
-                and not isinstance(left, BitStr) and not isinstance(right, BitStr):
-            # character comparison: pad shorter with blanks (PL/I rule)
-            n = max(len(left), len(right))
-            a, b = left.ljust(n), right.ljust(n)
-        else:
-            try:
-                a, b = to_number(left), to_number(right)
-            except PLIError:
-                a, b = to_string(left), to_string(right)
-            if isinstance(a, complex) or isinstance(b, complex):
-                if op not in ("EQ", "NE"):
-                    raise PLIError("COMPLEX values only compare with = / ^=")
-                eq = a == b
-                return BitStr("1" if (eq if op == "EQ" else not eq) else "0")
-        result = {
-            "EQ": a == b, "NE": a != b, "LT": a < b,
-            "LE": a <= b, "GT": a > b, "GE": a >= b,
-        }[op]
-        return BitStr("1" if result else "0")
-
-    def _bitop(self, op, left, right):
-        lb, rb = to_bits(left), to_bits(right)
-        n = max(len(lb), len(rb), 1)
-        lb, rb = lb.ljust(n, "0"), rb.ljust(n, "0")
-        if op == "AND":
-            return BitStr("".join("1" if x == "1" and y == "1" else "0"
-                                  for x, y in zip(lb, rb)))
-        return BitStr("".join("1" if x == "1" or y == "1" else "0"
-                              for x, y in zip(lb, rb)))
 
     # -- builtin functions --------------------------------------------------------
 

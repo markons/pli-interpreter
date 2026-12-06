@@ -1,0 +1,20 @@
+rc=0
+--- stdout
+MSG           =         HELLO, WORLD
+LENGTH(MSG)   =         12
+SUBSTR(MSG,8,5) =       WORLD
+INDEX(MSG,'WORLD') =    8
+after SUBSTR= :         HOWDY, WORL
+TRANSLATE     =         HELLO, wORLD
+VERIFY        =         3
+REPEAT('AB',2) =        ABABAB
+B1            =         '1010'B
+B1 & '0110'B  =         '0010'B
+B1 | '0110'B  =         '1110'B
+^B1           =         '0101'B
+loop I =                1
+loop I =                2
+loop I =                4
+loop I =                5
+final I =               6
+--- stderr

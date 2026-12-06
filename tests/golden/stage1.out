@@ -1,0 +1,14 @@
+rc=0
+--- stdout
+Employee:               GRACE                   HOPPER
+Salary:                 120000                  Years:                  40
+Backup:                 GRACE                   999                     orig still              120000
+caught ZERODIVIDE, oncode =                     320
+resumed after ZERODIVIDE
+bad digits in:          12X4
+resumed after CONVERSION
+user condition PAYDAY handled
+read:                   1
+read:                   2
+done.
+--- stderr

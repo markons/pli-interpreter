@@ -1,0 +1,19 @@
+rc=0
+--- stdout
+
+GOTO LOOP N =           3
+NESTED TOTAL =          37                      I =                     4                       J =                     3
+ODD                     1
+ODD                     3
+ODD                     5
+REPEAT                  1 3 9 27 81 
+ZERODIVIDE HANDLED
+RESUMED AFTER ZERODIVIDE
+RECOVERED, TRIES =      1
+1                       ODD
+2                       TWO
+3                       ODD
+4                       OTHER
+FILLED                  105                     TOTAL NOW               -1
+SQUARES                 16                      16
+--- stderr

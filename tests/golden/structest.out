@@ -1,0 +1,10 @@
+rc=0
+--- stdout
+Employee:               GRACE                   HOPPER
+Salary:                 120000                  Years:                  40
+Backup salary:          999                     orig still:             120000
+After raise, EMP.SALARY =                       125000
+
+whole structure via PUT LIST:
+GRACE                   HOPPER                  125000                  40
+--- stderr

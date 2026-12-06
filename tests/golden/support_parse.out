@@ -1,0 +1,8 @@
+rc=0
+--- stdout
+
+job   :                 JOB00124
+status:                 ABEND
+detail:                 S0C7 ABCPROC2
+JOB00124                needs attention ->      S0C7 ABCPROC2
+--- stderr

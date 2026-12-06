@@ -1,0 +1,5 @@
+rc=0
+--- stdout
+HELLO FROM THE PL/I IDE!; now press enter and type a name!
+AND HELLO,              World
+--- stderr

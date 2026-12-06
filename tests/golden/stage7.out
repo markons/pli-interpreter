@@ -1,0 +1,20 @@
+rc=0
+--- stdout
+A B C =                 42                      42                      41
+counter call #          1
+counter call #          2
+counter call #          3
+NOSIZE truncated:       345
+SIZE raised as usual
+clamped:                LLO
+from string:            ABCD                    1234
+squares:                1                       4                       9                       16                      25
+WHO ARE YOU?
+
+hello,                  yes
+zerodivide inside       DIVZERO
+read                    5
+read                    5
+endfile on file:        SYSIN
+done.
+--- stderr

@@ -1,0 +1,154 @@
+/*********************************************************************
+ * MATCH - recursive wildcard (glob-style) pattern matcher.
+ *
+ * Tests whether an entire input string matches a pattern built
+ * from these elements:
+ *
+ *   *      - matches a sequence of characters; if it is the last
+ *            pattern character it matches the whole rest of the
+ *            string. Mid-pattern, it consumes at least one
+ *            character (standard glob would allow zero).
+ *   ?      - matches exactly one arbitrary character.
+ *   [abc]  - character class: matches one character contained in
+ *            the brackets. An unclosed '[' makes the match fail.
+ *   other  - any other character matches itself literally.
+ *
+ * The match is anchored: the pattern must cover the input string
+ * from start to end, not just a substring of it.
+ *
+ * Example: match('hello.txt', 'h?llo.*') returns '1'b.
+ *
+ * Parameters:
+ *   string  char(*) - input string to test
+ *   pattern char(*) - wildcard pattern
+ * Returns:
+ *   bit(1) - '1'b if the string matches the pattern, '0'b if not
+ *
+ * Note: char_in_class is an external procedure implementing plain
+ * membership only; ranges such as [a-z] are not supported.
+ *********************************************************************/
+match: procedure (string, pattern) returns (bit(1));
+   declare string  char(*);
+   declare pattern char(*);
+
+   declare i fixed bin;
+   declare j fixed bin;
+
+   /* VARYING: a fixed CHAR(256) is blank-padded to 256 on every
+      assignment, so class || substr(...) was truncated back to blanks
+      and '[...]' classes never matched                                */
+   declare class char(256) varying;
+   declare k fixed bin;
+
+   i = 1;
+   j = 1;
+
+   do while (j <= length(pattern));
+
+      /* '*' wildcard */
+      if substr(pattern, j, 1) = '*' then do;
+         if j = length(pattern) then
+            return('1'b);
+
+         do i = i to length(string);
+            if match(substr(string, i + 1),
+                     substr(pattern, j + 1)) then
+               return('1'b);
+         end;
+
+         return('0'b);
+      end;
+
+      if i > length(string) then
+         return('0'b);
+
+      /* Character class */
+      if substr(pattern, j, 1) = '[' then do;
+
+         class = '';
+         k = j + 1;
+
+         /* PL/I does not short-circuit '&': a combined guard
+            (k <= length(pattern) & substr(pattern, k, 1) ^= ']')
+            still evaluates the SUBSTR once k is past the end and
+            raises STRINGRANGE.  Test the bound first, then the char. */
+         do while (k <= length(pattern));
+            if substr(pattern, k, 1) = ']' then
+               leave;
+            class = class || substr(pattern, k, 1);
+            k = k + 1;
+         end;
+
+         /* No closing ']' */
+         if k > length(pattern) then
+            return('0'b);
+
+         if ^ char_in_class(substr(string, i, 1), class) then
+            return('0'b);
+
+         j = k + 1;
+         i = i + 1;
+         iterate;
+      end;
+
+      /* '?' wildcard or literal */
+      if substr(pattern, j, 1) ^= '?'
+         & substr(pattern, j, 1) ^= substr(string, i, 1) then
+         return('0'b);
+
+      i = i + 1;
+      j = j + 1;
+   end;
+
+   if i > length(string) then
+      return('1'b);
+   else
+      return('0'b);
+
+end match;
+
+char_in_class: procedure (c, class) returns (bit(1));
+   declare c     char(*);
+   declare class char(*);
+   declare k fixed bin;
+
+   do k = 1 to length(class);
+      if substr(class, k, 1) = c then
+         return('1'b);
+   end;
+
+   return('0'b);
+end char_in_class;
+
+/* ---------------------------------------------------------------------
+   Test driver for MATCH.  Exercises literals, '?', trailing '*',
+   mid-pattern '*', and '[...]' character classes, including the
+   no-match and unclosed-bracket edge cases.
+   --------------------------------------------------------------------- */
+MATCHTEST: PROCEDURE OPTIONS(MAIN);
+   DECLARE R BIT(1);
+
+   R = MATCH('HELLO.TXT', 'H?LLO.*');
+   PUT LIST('match(HELLO.TXT, H?LLO.*)   =', R, '  expect 1');
+
+   R = MATCH('HELLO', 'HELLO');
+   PUT SKIP LIST('match(HELLO, HELLO)        =', R, '  expect 1');
+
+   R = MATCH('HELLO', 'HELLX');
+   PUT SKIP LIST('match(HELLO, HELLX)        =', R, '  expect 0');
+
+   R = MATCH('AXC', 'A[XYZ]C');
+   PUT SKIP LIST('match(AXC, A[XYZ]C)        =', R, '  expect 1');
+
+   R = MATCH('ABC', 'A[XYZ]C');
+   PUT SKIP LIST('match(ABC, A[XYZ]C)        =', R, '  expect 0');
+
+   R = MATCH('ABC', 'A[BC');
+   PUT SKIP LIST('match(ABC, A[BC)  (unclosed)=', R, '  expect 0');
+
+   R = MATCH('FILE.TXT', '*.TXT');
+   PUT SKIP LIST('match(FILE.TXT, *.TXT)     =', R, '  expect 1');
+
+   R = MATCH('README', '*');
+   PUT SKIP LIST('match(README, *)           =', R, '  expect 1');
+END MATCHTEST;

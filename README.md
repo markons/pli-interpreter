@@ -159,7 +159,8 @@ thread with live SYSPRINT output, a pre-supplied SYSIN tab, a
 procedure declared `PROC(parmvar) OPTIONS(MAIN)` (the GUI equivalent
 of the CLI's `--parm`, see *Runtime PARM* above), and an
 interactive `SYSIN>` console for `GET` input (`/*` or the EOF button
-signals ENDFILE); **Build EXE...** freezes the current program into a
+signals ENDFILE); **Stop** ends the run before the next statement,
+so it also interrupts a loop that does no I/O; **Build EXE...** freezes the current program into a
 standalone executable via `pli-build` (see *Building standalone
 executables* below), prompting for a save location. The interpreter
 itself has no dependency on the IDE.
@@ -221,7 +222,8 @@ allocation.  `GET` supports the `COPY` option (echoes input) and
 assignments to the listed variables (default action prints `A=value;`
 data-directed; `ON CHECK(x)` overrides).  Inside `ON CONVERSION` units
 the pseudo-variables `ONSOURCE`/`ONCHAR` may be assigned to correct the
-offending string, and a normal return **retries the conversion**.
+offending string, and a normal return **retries the conversion**
+(plain-variable assignment and `DO ... REPEAT`; see *Known deviations*).
 Secondary entry points: `P2: ENTRY(...) RETURNS(...);` inside a
 procedure.  `S1 = S2, BY NAME;` structure assignment by member name.
 **Aggregate expressions**: elementwise array arithmetic and `||`
@@ -229,7 +231,12 @@ procedure.  `S1 = S2, BY NAME;` structure assignment by member name.
 **cross-sections** `M(2,*)` / `M(*,1)` in expressions and as targets.
 PRINT paging on SYSPRINT: `OPEN FILE(SYSPRINT) PAGESIZE(n);`,
 `ENDPAGE` condition (the interrupted PUT resumes after the ON-unit),
-`PUT PAGE`, and the `LINENO` / `COUNT` builtins.  `DCL X ENTRY(...)`
+`PUT PAGE`, and the `LINENO` / `COUNT` builtins.  Every stream keeps
+its own column, line and page counters: `PUT FILE(F)` never moves
+SYSPRINT's `LINENO` or raises SYSPRINT's `ENDPAGE`, and a `PRINT` file
+raises its own `ENDPAGE(F)`.  Decimal text is converted exactly:
+`GET LIST` input such as `0.29` and `X = '19.99';` into a
+`FIXED DECIMAL(p,q)` target keep every digit (as source literals do).  `DCL X ENTRY(...)`
 declarations are accepted as descriptive.
 
 **ON-conditions** — `ON cond [SNAP] unit | SYSTEM`, `SIGNAL`, `REVERT`,
@@ -558,6 +565,66 @@ declared variable) for the rest of that scope.
   above).
 - ON-unit resumption is at statement granularity; PUT LIST tab stops
   are fixed at 24 columns.
+- `ON CONVERSION` retry (correcting `ONSOURCE`/`ONCHAR` and returning)
+  applies to assignments to plain variables and `DO ... REPEAT`; a
+  conversion into an array element, structure member or `DEFINED`
+  variable raises CONVERSION without the retry.
+
+## Python code generator (experimental)
+
+`pli.pygen` turns a PL/I program into a stand-alone Python program:
+
+```
+python -m pli.pygen prog.pli [sub.pli ...] [-o prog.py] [--stats] [--run]
+python prog.py [--parm STRING]
+```
+
+The output is ordinary, readable Python. Each PL/I procedure becomes
+a Python function, and nested procedures become nested functions, so
+closures give PL/I's lexical scoping and recursion. DO loops (all
+forms, including `REPEAT`, `WHILE`/`UNTIL`, `TO`/`BY`), `IF`,
+`SELECT`, `CALL`, `RETURN`, `STOP`, labeled `LEAVE`/`ITERATE` and
+`GOTO` become Python control flow; expressions call the interpreter's
+own operator and builtin code directly, with no AST walking.
+
+It is *not* a separate implementation of PL/I: the generated program
+imports the `pli` package as its runtime library (`pli/pyrt.py`), and
+variables are aliases of the interpreter's own storage objects. That
+is what makes it exact:
+
+- **Identical behaviour.** Conversions, `SIZE`/`ZERODIVIDE`/...
+  conditions, ON-units (including resumption at the next statement and
+  `GOTO` out of an ON-unit), by-reference arguments, `CHECK`, PUT
+  formatting and error messages are the interpreter's.
+- **Every program runs.** A statement or expression the generator
+  does not compile yet is executed by the interpreter from its AST
+  node (a *fallback*). Fallbacks currently cover GET, record I/O,
+  EXEC SQL, DISPLAY, ON/REVERT/SIGNAL statements, BEGIN blocks,
+  condition prefixes, structures and qualified names,
+  BASED/CONTROLLED/DEFINED storage, ENTRY/GENERIC calls, `CALL ...
+  EVENT`, and multiple-specification DO. `--stats` shows how much of a
+  program was compiled, e.g. `30 statements compiled, 0 via
+  interpreter (100% compiled)`.
+
+Speed: `pli/examples/bench.pli` (sieve, nested loops, recursion,
+string building) runs about 3-4× faster than interpreted, after the
+start-up cost both share (about 0.5 s to parse the grammar).
+
+`scripts/test_pygen.py` is the differential test. It generates every
+`pli/examples` program, runs it, and requires stdout, stderr and the
+exit code to be byte-identical to `python -m pli`. All examples pass.
+`pli/examples/pygen_demo.pli` exercises the tricky control-flow cases.
+
+Notes:
+
+- The generated file embeds the preprocessed source (`%INCLUDE`
+  members are baked in at generation time) and re-parses it at start-up
+  to recover the AST nodes used by fallbacks.
+- If `pli` is not importable, it adds the generating checkout's path to
+  `sys.path`. To run it elsewhere, put `pli/` on `PYTHONPATH`.
+- Variables are compiled as direct aliases only when their `DCL` is
+  among the leading declarations of a procedure. A `DCL` placed later
+  is still correct, but goes through the interpreter's name lookup.
 
 ## Java transpiler (experimental)
 
@@ -728,7 +795,33 @@ release.yml` runs this mode on both Windows and Linux for every pushed
 Both modes: CLI only, the Tkinter IDE is not packaged this way; the
 frozen binary bundles sqlite for `EXEC SQL` but not the Db2 driver
 (`ibm_db` pulls in a native client library with its own redistribution
-terms) — Db2 support needs the source install (`pip install ibm_db`).
+terms) — Db2 support needs the source install (`pip install ibm_db`),
+or a Nuitka build with `--with-db2` (below).
+
+### Nuitka backend (`--nuitka`, optional `--with-db2`)
+
+Either mode can compile with [Nuitka](https://nuitka.net) instead of
+PyInstaller: the Python code is translated to C and compiled, giving a
+smaller, faster single-file exe (generic interpreter: ~17 MB vs ~25 MB).
+
+```
+pip install nuitka
+python scripts/build.py --nuitka                      # dist\pli.exe
+python scripts/build.py --nuitka --with-db2           # + Db2 driver (~34 MB)
+python scripts/build.py --nuitka pli\examples\stage6.pli
+```
+
+The first build takes 10+ minutes (later ones reuse Nuitka's cache).
+On Windows Nuitka downloads a C compiler itself if none is usable.
+`--with-db2` bundles `ibm_db` and its `clidriver` (found next to the
+`ibm_db` install, or via `IBM_DB_HOME`), so `EXEC SQL CONNECT TO` a Db2
+database works from the exe with no Python or Db2 client installed —
+verified with `sqldemo_db2.pli` against a local Db2 LUW 12.1. Under
+the hood it needs `--include-raw-dir` for `clidriver` (Nuitka's
+`--include-data-dir` silently drops `.dll` files) and
+`--noinclude-dlls=db2*.dll` (otherwise Nuitka copies the Db2 DLLs into
+the app root, away from their side-by-side manifests, and Windows
+refuses to load them).
 
 **`pli-build`** (`pli/build.py`, run via `bin/pli-build` / `./pli-build.sh`
 / `pli-build.bat` or `python -m pli.build`) does the same two jobs as
@@ -764,6 +857,27 @@ END SHEBANGDEMO;
 chmod +x pli/examples/shebang_demo.pli && ./pli/examples/shebang_demo.pli
 ```
 
+## Testing
+
+```
+python scripts/test_examples.py        # every runnable example vs tests/golden/
+python -m unittest discover tests      # unit tests (values, streams, runtime)
+python scripts/test_pygen.py           # Python generator vs interpreter
+```
+
+`test_examples.py` runs every program in `pli/examples/` with its stdin
+fixture (and `--parm` / companion files where needed) and compares
+stdout, stderr and exit code with the recorded output in
+`tests/golden/<name>.out`; `--update [name.pli ...]` re-records, `-v`
+shows a diff. Examples that need a live Db2 or IRIS are skipped; output
+containing dates/times is compared with digits masked, and the
+multitasking demo `stage5.pli` is compared ignoring line order (its
+tasks print in scheduling order). Data files the record-I/O examples
+create in the working directory are removed before and after each run.
+`pli/examples/test_stage11.py` and
+`pli/examples/include_fetch_demo/test_include_fetch.py` are standalone
+scripted tests.
+
 ## Layout
 
 | File | Role |
@@ -771,13 +885,20 @@ chmod +x pli/examples/shebang_demo.pli && ./pli/examples/shebang_demo.pli
 | `pli/lexer.py` | `ply.lex` tokenizer |
 | `pli/parser.py` | `ply.yacc` LALR(1) grammar → AST, multi-error recovery |
 | `pli/nodes.py` | AST node classes |
-| `pli/interpreter.py` | evaluator, runtime types, conditions, I/O, builtins |
+| `pli/interpreter.py` | evaluator, storage types, conditions, record I/O, builtins |
+| `pli/values.py` | scalar value algebra: value types, `convert`, operators, comparisons |
+| `pli/streams.py` | STREAM I/O cursors (SYSIN/SYSPRINT/FILE/STRING): column, line, page, tokens |
 | `pli/picture.py` | PICTURE parsing/editing |
 | `pli/fixeddec.py` | exact FIXED DECIMAL(p,q) arithmetic |
 | `pli/preproc.py` | compile-time preprocessor |
 | `pli/sql.py` | EXEC SQL runtime (connections, cursors, WHENEVER) |
 | `pli/dli_preproc.py` | DL/I bridge: `CALL PLITDLI(...)` against an IRIS Global |
 | `pli/javagen.py` | experimental PL/I → Java transpiler (AST → Java source) |
+| `pli/pygen.py` | experimental PL/I → Python generator (`python -m pli.pygen`) |
+| `pli/pyrt.py` | runtime library of generated Python programs |
+| `scripts/test_pygen.py` | differential test: every example, generated vs interpreted |
+| `scripts/test_examples.py` | golden-output regression over every runnable example |
+| `tests/` | unit tests (`test_values.py`, `test_streams.py`, `test_runtime.py`) and `golden/` outputs |
 | `pli/__main__.py` | CLI entry point (`python -m pli`) |
 | `pli/examples/` | demo programs |
 | `javart/PLI.java` | runtime library for transpiled Java (I/O, builtins, conditions) |
