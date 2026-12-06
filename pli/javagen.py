@@ -3,31 +3,40 @@
 Scope: external and nested/recursive procedures, FIXED BINARY (as Java
 long) / FLOAT (as double) / CHAR / BIT / COMPLEX scalars, arrays of any
 dimensionality with arbitrary bounds (row-major, bounds-checked) and
-aggregate whole-array assignment, IF/DO(WHILE|UNTIL|iterative)/SELECT,
-GOTO restricted to labels at a procedure's own top level (goto-
-elimination via a switch/while dispatch loop), LEAVE/ITERATE via
-labeled break/continue, CALL/RETURN, multitasking (CALL...EVENT(e),
-WAIT, COMPLETION, STATUS via real Java threads), PUT/GET LIST, PUT/GET
-DATA (explicit ref list only), PUT/GET STRING, PUT EDIT (A,F,X,COL) +
-FORMAT statements + R(label) + (n)FMT repetition, string/bit/
-arithmetic/complex builtins.
+aggregate whole-array assignment, structures (DCL 1/2/.../LIKE, nested
+structures, qualified/partially-qualified/unqualified member access,
+structure assignment, structure/structure-member CALL arguments,
+PUT LIST/PUT DATA leaf flattening -- see StructType/_resolve_struct_node
+below), IF/DO(WHILE|UNTIL|iterative)/SELECT, GOTO restricted to labels
+at a procedure's own top level (goto-elimination via a switch/while
+dispatch loop), LEAVE/ITERATE via labeled break/continue, CALL/RETURN,
+multitasking (CALL...EVENT(e), WAIT, COMPLETION, STATUS via real Java
+threads), PUT/GET LIST, PUT/GET DATA (explicit ref list only), PUT/GET
+STRING, PUT EDIT (A,F,X,COL) + FORMAT statements + R(label) + (n)FMT
+repetition, string/bit/arithmetic/complex builtins.
 
 Deliberately NOT supported (raises CodegenError with a clear message
-rather than silently mistranslating): structures, PICTURE, ON-conditions,
-BASED/POINTER/CONTROLLED/DEFINED/UNSPEC, record I/O, exact FIXED DECIMAL,
-BEGIN blocks, GET EDIT, file I/O, SQL. The preprocessor is fine (it
-already runs as a text pass before parsing).
+rather than silently mistranslating): arrays of structures, BASED/
+CONTROLLED structures, REFER, structure aggregate expressions, BY NAME
+assignment, PICTURE, ON-conditions, BASED/POINTER/CONTROLLED/DEFINED/
+UNSPEC, record I/O, exact FIXED DECIMAL, BEGIN blocks, GET EDIT, file
+I/O, SQL. The preprocessor is fine (it already runs as a text pass
+before parsing).
 
 Scalars are generated as 1-element Java arrays (long[1]/double[1]/
 String[1]/PLI.Complex[1]/PLI.Event[1]) so CALL-by-reference is just
 array aliasing; PL/I arrays map to one flat Java array regardless of
-dimensionality (row-major linearization). Nested PL/I procedures become
-non-static Java inner classes, relying on Java's automatic
-implicit-outer-instance capture to reproduce PL/I's static (lexical)
-scoping and to make recursive self-calls and sibling calls "just work"
-with no special casing at the call site; the codegen's own symbol
-table (Ctx) is parent-chained the same way, so a nested procedure's
-code can resolve a name declared in an enclosing procedure.
+dimensionality (row-major linearization); structures map to a generated
+static nested class per distinct SHAPE (not per declaration site, so a
+structure parameter re-declared in a callee shares the caller's class
+instead of an incompatible new one -- see _struct_signature). Nested
+PL/I procedures become non-static Java inner classes, relying on
+Java's automatic implicit-outer-instance capture to reproduce PL/I's
+static (lexical) scoping and to make recursive self-calls and sibling
+calls "just work" with no special casing at the call site; the
+codegen's own symbol table (Ctx) is parent-chained the same way, so a
+nested procedure's code can resolve a name declared in an enclosing
+procedure.
 """
 from . import nodes as N
 from .fixeddec import FixedDec
@@ -77,13 +86,27 @@ _JAVA_ELEM = {"long": "long", "double": "double", "string": "String",
              "complex": "PLI.Complex", "event": "PLI.Event"}
 
 
+class StructType:
+    """Java class descriptor for one PL/I structure declaration (one per
+    DCL 1 .../LIKE occurrence -- not shared/interned, mirroring how the
+    interpreter builds a fresh PLIStructure per declaration)."""
+    def __init__(self, java_class_name):
+        self.java_class_name = java_class_name
+        self.members = {}    # name -> VarInfo (leaf) or StructType (nested)
+        self.order = []      # member names, declaration order (for PUT LIST etc.)
+        self.spec = None     # (level, subitems AST) -- kept for LIKE, mirrors
+                             # the interpreter's PLIStructure.spec
+
+
 class VarInfo:
     __slots__ = ("kind", "is_array", "size", "char_len", "is_bit", "varying",
-                "dims")
+                "dims", "struct_type", "file_indexed")
 
     def __init__(self, kind, is_array=False, size=None, char_len=None,
-                is_bit=False, varying=False, dims=None):
-        self.kind = kind          # 'long' | 'double' | 'string' | 'complex' | 'event'
+                is_bit=False, varying=False, dims=None, struct_type=None,
+                file_indexed=False):
+        self.kind = kind          # 'long'|'double'|'string'|'complex'|'event'
+                                  # |'struct'|'file'
         self.is_array = is_array
         self.size = size          # total flat element count (concrete arrays)
         self.char_len = char_len  # constant CHAR(n) width, or None/"*"
@@ -91,13 +114,21 @@ class VarInfo:
         self.varying = varying
         self.dims = dims          # [(lo,hi), ...] ints; None = scalar, or
                                   # a 1-D assumed-size (*) array parameter
+        self.struct_type = struct_type  # StructType, for kind == "struct"
+        self.file_indexed = file_indexed  # for kind == "file"
 
     def jtype(self):
-        # Every field is a Java array (single bracket level): PL/I scalars
-        # are 1-element arrays (so CALL-by-reference is just aliasing);
-        # PL/I arrays are already reference types and need no extra boxing.
-        # Multi-dimensional PL/I arrays are still ONE Java array, flattened
-        # row-major (see JavaCodeGen._flat_offset).
+        if self.kind == "struct":
+            # A structure is already a Java reference type (an object):
+            # no 1-element-array boxing needed for CALL-by-reference.
+            return self.struct_type.java_class_name
+        if self.kind == "file":
+            return "PLI.PLIFile"  # plain object reference, like a struct
+        # Every other field is a Java array (single bracket level): PL/I
+        # scalars are 1-element arrays (so CALL-by-reference is just
+        # aliasing); PL/I arrays are already reference types and need no
+        # extra boxing. Multi-dimensional PL/I arrays are still ONE Java
+        # array, flattened row-major (see JavaCodeGen._flat_offset).
         return _JAVA_ELEM[self.kind] + "[]"
 
 
@@ -170,6 +201,32 @@ def expand_init(items):
             out.append(it[1])
         else:
             out.append(it)  # legacy: bare expression node
+    return out
+
+
+def group_declares(items):
+    """Group a flat DeclItem list into ('SCALAR', item) and
+    ('STRUCT', root_item, subitems) entries, mirroring exec_Declare's
+    level-based grouping (structures never span DCL statements, so
+    grouping the whole concatenated multi-statement list is equivalent
+    to grouping each statement separately)."""
+    out = []
+    i = 0
+    while i < len(items):
+        item = items[i]
+        if item.level is None:
+            out.append(("SCALAR", item))
+            i += 1
+        elif item.level == 1:
+            j = i + 1
+            while j < len(items) and (items[j].level or 0) > 1:
+                j += 1
+            out.append(("STRUCT", item, items[i + 1:j]))
+            i = j
+        else:
+            raise CodegenError("line %d: level %d item %s without a "
+                               "level 1" % (item.lineno, item.level,
+                                           item.names[0]))
     return out
 
 
@@ -261,6 +318,15 @@ class JavaCodeGen:
         self.ctx = None
         self.loop_counter = 0
         self.tmp_counter = 0
+        self.struct_counter = 0
+        self.struct_defs = []  # generated structure-type class text, all
+                               # spliced in near the top of the file
+        self.struct_cache = {}  # shape signature -> StructType, so two
+                                # structurally-identical DCLs (e.g. a
+                                # structure parameter re-declared in the
+                                # callee, matching the caller's variable)
+                                # share ONE Java class instead of two
+                                # incompatible ones
         self.proc_seen = {}    # id(ProcDef) -> java class name, to dedupe
 
     def _new_temp(self):
@@ -329,10 +395,17 @@ class JavaCodeGen:
         self.indent -= 1
         self.w("}")
         self.w()
+        # Structure-type classes are generated as a side effect of
+        # gen_proc_class (into self.struct_defs, since they may be
+        # discovered mid-procedure); splice them in here, right after
+        # main() and before the procedure classes, once they're all known.
+        insert_at = len(self.lines)
         for name, proc in top_procs:
             self.gen_proc_class(name, proc, is_static=True)
         self.indent -= 1
         self.w("}")
+        if self.struct_defs:
+            self.lines[insert_at:insert_at] = self.struct_defs
         return "\n".join(self.lines) + "\n"
 
     def _collect_ret_kinds(self, name, proc):
@@ -352,26 +425,47 @@ class JavaCodeGen:
     def gen_proc_class(self, pli_name, proc, is_static):
         jname = sanitize(pli_name)
         declares = collect_declares(proc.body)
+        groups = group_declares(declares)
         nested = collect_nested_procs(proc.body)
+        param_names = set(proc.params)
 
+        # Process every DECLARE group (scalar/array and structure) in
+        # declaration order, so a LIKE can reference an earlier structure
+        # declared locally in this same procedure. local_groups collects
+        # the (name, info) pairs that are NOT parameters, for field
+        # emission below; param_infos is filled separately afterwards,
+        # in proc.params order (which is the actual calling convention
+        # and need not match declaration order).
         syms = {}
+        local_scalar_items = []   # DeclItem, emitted once via _emit_field
+        local_struct_roots = []   # (name, info), one default-constructed field
+        for group in groups:
+            if group[0] == "SCALAR":
+                item = group[1]
+                info = self._var_info(item)
+                for nm in item.names:
+                    syms[nm] = info
+                # matches the pre-structures behavior: a factored DCL with
+                # a mix of parameter and non-parameter names drops the
+                # non-parameter ones if ANY name in the item is a
+                # parameter (a narrow, pre-existing limitation, not new)
+                if not any(nm in param_names for nm in item.names):
+                    local_scalar_items.append(item)
+            else:
+                _, root_item, subitems = group
+                nm = root_item.names[0]
+                info = self._declare_struct(root_item, subitems, syms)
+                syms[nm] = info
+                if nm not in param_names:
+                    local_struct_roots.append((nm, info))
+
         param_infos = []
         for pname in proc.params:
-            item = next((d for d in declares
-                        if pname in d.names), None)
-            if item is None:
+            if pname not in syms:
                 raise CodegenError("parameter %s of %s has no DECLARE "
                                    "(required by the Java backend)"
                                    % (pname, pli_name))
-            info = self._var_info(item)
-            syms[pname] = info
-            param_infos.append((pname, info))
-
-        local_items = [d for d in declares if not any(
-            n in [p for p, _ in param_infos] for n in d.names)]
-        for item in local_items:
-            for nm in item.names:
-                syms[nm] = self._var_info(item)
+            param_infos.append((pname, syms[pname]))
 
         ret_kind = None
         if proc.returns:
@@ -384,9 +478,12 @@ class JavaCodeGen:
         # fields: parameters (declared, bound in invoke()) then locals
         for pname, info in param_infos:
             self.w("private %s %s;" % (info.jtype(), sanitize(pname)))
-        for item in local_items:
+        for item in local_scalar_items:
             self._emit_field(item, syms)
-        if param_infos or local_items:
+        for nm, info in local_struct_roots:
+            self.w("private %s %s = new %s();"
+                  % (info.jtype(), sanitize(nm), info.jtype()))
+        if param_infos or local_scalar_items or local_struct_roots:
             self.w()
 
         # This procedure's Ctx is set up now (chained to the enclosing
@@ -438,6 +535,8 @@ class JavaCodeGen:
         self.ctx = old_ctx
 
     def _var_info(self, item):
+        if any(k == "FILE" for k, _ in item.attrs):
+            return self._var_info_file(item)
         base, char_len, is_bit, varying = resolve_attrs(item.attrs, item.names[0])
         if item.dims is not None:
             if len(item.dims) == 1 and item.dims[0] == ("*",):
@@ -460,8 +559,308 @@ class JavaCodeGen:
         cl = resolve_char_len(char_len)
         return VarInfo(base, char_len=cl, is_bit=is_bit, varying=varying)
 
+    def _var_info_file(self, item):
+        """DCL f FILE RECORD [KEYED] ENV(INDEXED); -- record I/O only
+        (STREAM/PRINT files need no DCL at all, since PUT/GET LIST/EDIT
+        already target stdin/stdout directly; EXCLUSIVE/REGIONAL are
+        out of scope for the Java backend)."""
+        indexed = False
+        for k, v in item.attrs:
+            if k != "GENERIC":
+                continue
+            gname, gargs = v
+            if gname in ("ENVIRONMENT", "ENV") and gargs:
+                for a in gargs:
+                    n = getattr(a, "name", None)
+                    if n == "INDEXED":
+                        indexed = True
+                    elif n == "REGIONAL":
+                        raise CodegenError(
+                            "line %d: ENV(REGIONAL(...)) files are not "
+                            "supported by the Java backend" % item.lineno)
+            elif gname == "EXCLUSIVE":
+                raise CodegenError("line %d: EXCLUSIVE files are not "
+                                   "supported by the Java backend"
+                                   % item.lineno)
+            elif gname in ("STREAM", "PRINT"):
+                raise CodegenError(
+                    "line %d: STREAM/PRINT file declarations are not "
+                    "needed by the Java backend (PUT/GET LIST/EDIT "
+                    "already target stdin/stdout directly)" % item.lineno)
+        return VarInfo("file", file_indexed=indexed)
+
+    # ---- structures ---------------------------------------------------------
+
+    def _declare_struct(self, root_item, subitems, syms_so_far):
+        """Entry point for one top-level `1 NAME, 2 ..., ...;` group ->
+        VarInfo(kind='struct')."""
+        lineno = root_item.lineno
+        kinds = {k for k, _ in root_item.attrs}
+        if "BASED" in kinds or "CONTROLLED" in kinds:
+            raise CodegenError("line %d: BASED/CONTROLLED structures are "
+                               "not yet supported by the Java backend"
+                               % lineno)
+        if root_item.dims is not None:
+            raise CodegenError("line %d: arrays of structures are not "
+                               "supported by the Java backend" % lineno)
+        like_ref = next((v for k, v in root_item.attrs if k == "LIKE"), None)
+        if like_ref is not None:
+            tmpl = self._resolve_like_target(like_ref, syms_so_far, lineno)
+            level, subitems = tmpl.spec
+        else:
+            level = root_item.level
+        stype = self._new_struct_type(subitems, level)
+        return VarInfo("struct", struct_type=stype)
+
+    def _new_struct_type(self, subitems, level):
+        """Build one StructType (recursively, for nested members) and
+        append its generated Java class text to self.struct_defs, using
+        a temporarily redirected line buffer so the class body can be
+        built with the normal indent-aware self.w(). Reuses an existing
+        class for a structurally-identical shape (see struct_cache)."""
+        sig = self._struct_signature(subitems, level)
+        cached = self.struct_cache.get(sig)
+        if cached is not None:
+            return cached
+        self.struct_counter += 1
+        stype = StructType("_Struct%d" % self.struct_counter)
+        stype.spec = (level, subitems)
+        self.struct_cache[sig] = stype
+        saved_lines, saved_indent = self.lines, self.indent
+        self.lines = []
+        self.indent = 1
+        self.w("static final class %s {" % stype.java_class_name)
+        self.indent += 1
+        self._build_struct_members(stype, subitems, 0, level)
+        self.indent -= 1
+        self.w("}")
+        self.w()
+        self.struct_defs.extend(self.lines)
+        self.lines, self.indent = saved_lines, saved_indent
+        return stype
+
+    def _struct_signature(self, subitems, level):
+        """A hashable signature of a structure shape (level + resolved
+        member types, recursively) so structurally-identical
+        declarations share one Java class. Built from each member's
+        resolved VarInfo, not the raw AST, so two textually-separate
+        but equivalent DCLs (e.g. a struct parameter's local redeclare)
+        compare equal."""
+        parts = [level]
+        i = 0
+        while i < len(subitems) and subitems[i].level > level:
+            it = subitems[i]
+            nm = it.names[0]
+            is_node = (i + 1 < len(subitems)
+                      and subitems[i + 1].level > it.level)
+            like_ref = next((v for k, v in it.attrs if k == "LIKE"), None)
+            if like_ref is not None:
+                # LIKE's target may not be resolvable yet at signature
+                # time in every context; keep it simple and always-fresh
+                # rather than risk an incorrect cache hit.
+                parts.append(("LIKE", nm, id(it)))
+                i += 1
+            elif is_node:
+                j = i + 1
+                while j < len(subitems) and subitems[j].level > it.level:
+                    j += 1
+                parts.append((nm, self._struct_signature(
+                    subitems[i + 1:j], it.level)))
+                i = j
+            else:
+                info = self._var_info(it)
+                dims = tuple(info.dims) if info.dims is not None else None
+                parts.append((nm, info.kind, info.char_len, info.is_bit,
+                             info.varying, dims, info.size))
+                i += 1
+        return tuple(parts)
+
+    def _build_struct_members(self, stype, items, i, parent_level):
+        while i < len(items) and items[i].level > parent_level:
+            it = items[i]
+            nm = it.names[0]
+            like_ref = next((v for k, v in it.attrs if k == "LIKE"), None)
+            is_node = (i + 1 < len(items) and items[i + 1].level > it.level)
+            if like_ref is not None:
+                tmpl = self._resolve_like_target(like_ref, stype.members,
+                                                 it.lineno)
+                level, sub_items = tmpl.spec
+                sub_type = self._new_struct_type(sub_items, level)
+                i += 1
+            elif is_node:
+                j = i + 1
+                while j < len(items) and items[j].level > it.level:
+                    j += 1
+                sub_type = self._new_struct_type(items[i + 1:j], it.level)
+                i = j
+            else:
+                info = self._var_info(it)
+                self._emit_field(it, {nm: info})
+                stype.members[nm] = info
+                stype.order.append(nm)
+                i += 1
+                continue
+            stype.members[nm] = sub_type
+            stype.order.append(nm)
+            self.w("%s %s = new %s();"
+                  % (sub_type.java_class_name, sanitize(nm),
+                     sub_type.java_class_name))
+        return i
+
+    def _resolve_like_target(self, ref, syms_so_far, lineno):
+        if not isinstance(ref, N.Ref) or ref.args is not None:
+            raise CodegenError("line %d: LIKE target must be a plain "
+                               "structure or member name" % lineno)
+        info = syms_so_far.get(ref.name)
+        if info is not None and info.kind == "struct":
+            target = info.struct_type
+        else:
+            found = self._search_unqualified_in(ref.name, syms_so_far)
+            if found is None and self.ctx is not None:
+                found = self._search_unqualified(ref.name)
+            if found is None or not isinstance(found[1], StructType):
+                raise CodegenError("line %d: LIKE %s: not a structure"
+                                   % (lineno, ref.name))
+            target = found[1]
+        if target.spec is None:
+            raise CodegenError("line %d: LIKE %s: structure has no "
+                               "declaration spec" % (lineno, ref.name))
+        return target
+
+    def _search_unqualified_in(self, name, syms_dict):
+        """Search just the given scope's structures for an unqualified
+        member match (mirrors PLIStructure.find, applied to every
+        struct-typed entry in one scope). The path returned is relative
+        to the SCOPE (starts with the structure variable's own name),
+        not just relative to the structure type."""
+        hits = []
+        for vname, info in syms_dict.items():
+            if info.kind == "struct":
+                found = self._find_in_struct(info.struct_type, name)
+                if found is not None:
+                    path, result = found
+                    hits.append(([vname] + path, result))
+        if len(hits) > 1:
+            raise CodegenError("ambiguous unqualified reference %s" % name)
+        return hits[0] if hits else None
+
+    def _search_unqualified(self, name):
+        """Search enclosing procedure scopes, innermost first (Ctx
+        chain); the first scope with ANY hit wins, matching the
+        interpreter's _search_member exactly."""
+        ctx = self.ctx
+        while ctx is not None:
+            hit = self._search_unqualified_in(name, ctx.syms)
+            if hit is not None:
+                return hit
+            ctx = ctx.parent
+        return None
+
+    def _find_in_struct(self, stype, name):
+        """Mirror PLIStructure.find: a direct member wins immediately;
+        otherwise a unique match within nested structures. Returns
+        (path_list, VarInfo_or_StructType) or None."""
+        if name in stype.members:
+            return ([name], stype.members[name])
+        hits = []
+        for mname, m in stype.members.items():
+            if isinstance(m, StructType):
+                sub = self._find_in_struct(m, name)
+                if sub is not None:
+                    hits.append(([mname] + sub[0], sub[1]))
+        if len(hits) > 1:
+            raise CodegenError("ambiguous reference %s in structure %s"
+                               % (name, stype.java_class_name))
+        return hits[0] if hits else None
+
+    def _join_path(self, prefix, path):
+        parts = ([prefix] if prefix else []) + [sanitize(p) for p in path]
+        return ".".join(parts)
+
+    def _build_path_text(self, prefix, path, result, args, lineno):
+        """Java expression text for `prefix` qualified by `path`, ending
+        at a leaf VarInfo (with [0]/subscript as needed) or a nested
+        StructType (plain object reference, no bracket)."""
+        base_text = self._join_path(prefix, path[:-1])
+        last = sanitize(path[-1])
+        full_prefix = (base_text + "." if base_text else "") + last
+        if isinstance(result, StructType):
+            if args is not None:
+                raise CodegenError("line %d: %s is a structure, not an "
+                                   "array" % (lineno, path[-1]))
+            return (full_prefix, result)
+        if args is not None:
+            if not result.is_array:
+                raise CodegenError("line %d: %s is not an array"
+                                   % (lineno, path[-1]))
+            offset = self._subscript_index(result, args, full_prefix, lineno)
+            return ("%s[(int)(%s)]" % (full_prefix, offset), result)
+        if result.is_array:
+            return (full_prefix, result)
+        return ("%s[0]" % full_prefix, result)
+
+    def _resolve_struct_node(self, node, lineno):
+        """For a Ref or Member AST node: returns (java_text, result)
+        where result is a VarInfo (java_text already has any [0]/
+        subscript applied) or a StructType (java_text is a plain object
+        reference). Used wherever code needs to know if something is a
+        structure, not just its (text, kind) expr() form."""
+        if isinstance(node, N.Ref):
+            info = self.ctx.lookup(node.name)
+            if info is not None:
+                jn = sanitize(node.name)
+                if info.kind == "struct":
+                    if node.args is not None:
+                        raise CodegenError("line %d: %s is a structure, "
+                                           "not an array"
+                                           % (lineno, node.name))
+                    return (jn, info.struct_type)
+                return self._build_path_text("", [node.name], info,
+                                             node.args, lineno)
+            found = self._search_unqualified(node.name)
+            if found is None:
+                raise CodegenError("line %d: %s is not declared (the Java "
+                                   "backend has no implicit-declaration "
+                                   "fallback)" % (lineno, node.name))
+            path, result = found
+            return self._build_path_text("", path, result, node.args, lineno)
+        if isinstance(node, N.Member):
+            base_text, base_result = self._resolve_struct_node(node.base, lineno)
+            if not isinstance(base_result, StructType):
+                raise CodegenError("line %d: qualified reference on a "
+                                   "non-structure" % lineno)
+            found = self._find_in_struct(base_result, node.name)
+            if found is None:
+                raise CodegenError("line %d: %s has no member %s"
+                                   % (lineno, base_result.java_class_name,
+                                      node.name))
+            path, result = found
+            return self._build_path_text(base_text, path, result,
+                                         node.args, lineno)
+        raise CodegenError("line %d: unsupported structure reference"
+                           % lineno)
+
+    def _struct_leaves(self, stype, prefix):
+        """(java_text, VarInfo) for every leaf field, in declaration
+        order, mirroring PLIStructure.leaves()."""
+        out = []
+        for nm in stype.order:
+            m = stype.members[nm]
+            path_prefix = (prefix + "." if prefix else "") + sanitize(nm)
+            if isinstance(m, StructType):
+                out.extend(self._struct_leaves(m, path_prefix))
+            else:
+                out.append((path_prefix, m))
+        return out
+
     def _emit_field(self, item, syms):
         info = syms[item.names[0]]
+        if info.kind == "file":
+            for nm in item.names:
+                self.w('private PLI.PLIFile %s = PLI.mkFile("%s", %s);'
+                      % (sanitize(nm), nm,
+                         "true" if info.file_indexed else "false"))
+            return
         raw_init = next((v for k, v in item.attrs if k == "INIT"), None)
         init_vals = expand_init(raw_init) if raw_init is not None else None
         for nm in item.names:
@@ -570,27 +969,33 @@ class JavaCodeGen:
         target = stmt.target
         if isinstance(target, N.Ref) and target.name == "SUBSTR" and target.args:
             base_ref = target.args[0]
-            if not isinstance(base_ref, N.Ref) or base_ref.args is not None:
+            if not isinstance(base_ref, (N.Ref, N.Member)):
                 raise CodegenError("line %d: SUBSTR pseudo-variable target "
                                    "must be a plain scalar variable"
                                    % stmt.lineno)
-            info = self._sym(base_ref.name, stmt.lineno)
+            base_text, base_result = self._resolve_struct_node(
+                base_ref, stmt.lineno)
+            if isinstance(base_result, StructType) or base_result.is_array:
+                raise CodegenError("line %d: SUBSTR pseudo-variable target "
+                                   "must be a plain scalar variable"
+                                   % stmt.lineno)
             i_text, _ = self.expr(target.args[1])
             if len(target.args) > 2:
                 len_text, _ = self.expr(target.args[2])
             else:
-                len_text = "(%s[0].length() - (%s) + 1)" % (
-                    sanitize(base_ref.name), i_text)
+                len_text = "(%s.length() - (%s) + 1)" % (base_text, i_text)
             val_text, _ = self.expr(stmt.value)
-            jn = sanitize(base_ref.name)
-            self.w("%s[0] = PLI.substrAssign(%s[0], %s, %s, %s);"
-                  % (jn, jn, i_text, len_text, val_text))
+            self.w("%s = PLI.substrAssign(%s, %s, %s, %s);"
+                  % (base_text, base_text, i_text, len_text, val_text))
             return
-        if isinstance(target, N.Ref) and target.args is None:
-            info = self._sym(target.name, stmt.lineno)
-            if info.is_array:
-                self._gen_aggregate_assign(info, sanitize(target.name),
-                                           stmt.value, stmt.lineno)
+        if isinstance(target, (N.Ref, N.Member)):
+            text, result = self._resolve_struct_node(target, stmt.lineno)
+            if isinstance(result, StructType):
+                self._gen_struct_assign(result, text, stmt.value, stmt.lineno)
+                return
+            if target.args is None and result.is_array:
+                self._gen_aggregate_assign(result, text, stmt.value,
+                                           stmt.lineno)
                 return
         val_text, val_kind = self.expr(stmt.value)
         self._gen_store(target, val_text, val_kind, stmt.lineno)
@@ -611,21 +1016,23 @@ class JavaCodeGen:
         and kind) or A = expr; (broadcast expr to every element). expr
         is evaluated exactly once into a temp, even though the loop body
         text is emitted once too -- important if expr has side effects
-        (e.g. a function call)."""
-        if isinstance(value_node, N.Ref) and value_node.args is None:
-            src_info = self.ctx.lookup(value_node.name)
-            if src_info is not None and src_info.is_array:
-                if src_info.kind != info.kind:
+        (e.g. a function call). `jn` may be a dotted structure-member
+        path, not just a bare variable name."""
+        if isinstance(value_node, (N.Ref, N.Member)) and \
+                getattr(value_node, "args", None) is None:
+            src_text, src_result = self._resolve_struct_node(
+                value_node, lineno)
+            if isinstance(src_result, VarInfo) and src_result.is_array:
+                if src_result.kind != info.kind:
                     raise CodegenError(
                         "line %d: array assignment requires matching "
                         "element types" % lineno)
-                src_jn = sanitize(value_node.name)
                 self.w("if (%s.length != %s.length) throw new "
                       "PLI.PLIError(\"ERROR\", \"array assignment: "
-                      "extent mismatch\");" % (jn, src_jn))
+                      "extent mismatch\");" % (jn, src_text))
                 self.w("for (int _i = 0; _i < %s.length; _i++) "
                       "%s[_i] = %s;"
-                      % (jn, jn, self._pad_if_char("%s[_i]" % src_jn, info)))
+                      % (jn, jn, self._pad_if_char("%s[_i]" % src_text, info)))
                 return
         val_text, val_kind = self.expr(value_node)
         coerced = self._bool_to_string(val_text, val_kind, info)
@@ -634,23 +1041,80 @@ class JavaCodeGen:
         self.w("for (int _i = 0; _i < %s.length; _i++) %s[_i] = %s;"
               % (jn, jn, self._pad_if_char(tmp, info)))
 
+    def _gen_struct_assign(self, dst_type, dst_text, value_node, lineno):
+        """A = B; where A is a structure. B may be another structure of
+        the same shape (leaf-by-leaf copy, mirroring the interpreter's
+        _assign_structure) or a scalar broadcast to every leaf (Java's
+        static typing means every leaf must share the source's kind --
+        narrower than PL/I's automatic per-leaf conversion, but checked
+        and reported clearly rather than silently wrong)."""
+        src_result = None
+        if isinstance(value_node, (N.Ref, N.Member)) and \
+                getattr(value_node, "args", None) is None:
+            src_text, src_result = self._resolve_struct_node(
+                value_node, lineno)
+        if isinstance(src_result, StructType):
+            dst_leaves = self._struct_leaves(dst_type, dst_text)
+            src_leaves = self._struct_leaves(src_result, src_text)
+            if len(dst_leaves) != len(src_leaves):
+                raise CodegenError(
+                    "line %d: structure assignment: %s and %s have "
+                    "different shapes" % (lineno, dst_type.java_class_name,
+                                          src_result.java_class_name))
+            for (dtext, dinfo), (stext, sinfo) in zip(dst_leaves, src_leaves):
+                if dinfo.is_array and sinfo.is_array:
+                    if dinfo.kind != sinfo.kind:
+                        raise CodegenError(
+                            "line %d: structure assignment: member shape "
+                            "mismatch in %s"
+                            % (lineno, dst_type.java_class_name))
+                    self.w("for (int _i = 0; _i < %s.length; _i++) "
+                          "%s[_i] = %s;"
+                          % (dtext, dtext,
+                             self._pad_if_char("%s[_i]" % stext, dinfo)))
+                elif not dinfo.is_array and not sinfo.is_array:
+                    self.w("%s[0] = %s;"
+                          % (dtext, self._pad_if_char("%s[0]" % stext, dinfo)))
+                else:
+                    raise CodegenError(
+                        "line %d: structure assignment: member shape "
+                        "mismatch in %s" % (lineno, dst_type.java_class_name))
+            return
+        leaves = self._struct_leaves(dst_type, dst_text)
+        if not leaves:
+            return
+        val_text, val_kind = self.expr(value_node)
+        first_kind = leaves[0][1].kind
+        coerced = self._bool_to_string(val_text, val_kind, leaves[0][1])
+        tmp = self._new_temp()
+        self.w("%s %s = %s;" % (_JAVA_ELEM[first_kind], tmp, coerced))
+        for dtext, dinfo in leaves:
+            if dinfo.kind != first_kind:
+                raise CodegenError(
+                    "line %d: broadcasting a scalar to structure %s needs "
+                    "every member to share the same type (Java backend "
+                    "limitation)" % (lineno, dst_type.java_class_name))
+            if dinfo.is_array:
+                self.w("for (int _i = 0; _i < %s.length; _i++) %s[_i] = %s;"
+                      % (dtext, dtext, self._pad_if_char(tmp, dinfo)))
+            else:
+                self.w("%s[0] = %s;" % (dtext, self._pad_if_char(tmp, dinfo)))
+
     def _gen_store(self, target, val_text, val_kind, lineno):
-        if not isinstance(target, N.Ref):
+        """Assign already-evaluated Java text into a scalar/array-element
+        target (Ref, Member, or an unqualified member reference). Does
+        NOT handle whole-array/whole-structure targets -- gen_Assign
+        routes those to _gen_aggregate_assign/_gen_struct_assign first."""
+        if not isinstance(target, (N.Ref, N.Member)):
             raise CodegenError("line %d: unsupported assignment target"
                                % lineno)
-        info = self._sym(target.name, lineno)
-        jn = sanitize(target.name)
-        if target.args is not None:
-            if not info.is_array:
-                raise CodegenError("line %d: %s is not an array"
-                                   % (lineno, target.name))
-            offset = self._subscript_index(info, target.args, jn, lineno)
-            lhs = "%s[(int)(%s)]" % (jn, offset)
-        else:
-            lhs = "%s[0]" % jn
-        text = self._bool_to_string(val_text, val_kind, info)
-        text = self._pad_if_char(text, info)
-        self.w("%s = %s;" % (lhs, text))
+        text, result = self._resolve_struct_node(target, lineno)
+        if isinstance(result, StructType):
+            raise CodegenError("line %d: cannot assign a scalar value to "
+                               "a structure" % lineno)
+        coerced = self._bool_to_string(val_text, val_kind, result)
+        coerced = self._pad_if_char(coerced, result)
+        self.w("%s = %s;" % (text, coerced))
 
     def gen_CallStmt(self, stmt):
         opts = dict((k.upper(), v) for k, v in (getattr(stmt, "opts", None) or []))
@@ -686,6 +1150,206 @@ class JavaCodeGen:
         self.w("PLI.wait(new PLI.Event[]{%s}, %s);"
               % (", ".join(ev_texts), count))
 
+    # ---- record I/O (CONSECUTIVE / INDEXED only -- see README for the
+    # full list of excluded I/O forms: LOCATE, EXCLUSIVE, REGIONAL,
+    # EVENT-based async I/O, UNLOCK) ----
+
+    def gen_IOStmt(self, stmt):
+        opts = dict((k.upper(), v) for k, v in stmt.opts)
+        verb = stmt.verb
+        if verb in ("UNLOCK", "LOCATE"):
+            raise CodegenError("line %d: %s is not supported by the Java "
+                               "backend" % (stmt.lineno, verb))
+        if "EVENT" in opts:
+            raise CodegenError("line %d: EVENT(...) on record I/O is not "
+                               "supported by the Java backend" % stmt.lineno)
+        fname = opts.get("FILE")
+        if fname is None:
+            raise CodegenError("line %d: %s needs FILE(...)"
+                               % (stmt.lineno, verb))
+        finfo = self._sym(fname, stmt.lineno)
+        if finfo.kind != "file":
+            raise CodegenError("line %d: %s is not a FILE"
+                               % (stmt.lineno, fname))
+        jf = sanitize(fname)
+
+        if verb == "OPEN":
+            mode = None
+            for m in ("INPUT", "OUTPUT", "UPDATE"):
+                if m in opts:
+                    mode = m
+            title_text = "null"
+            if opts.get("TITLE") is not None:
+                title_text, _ = self.expr(opts["TITLE"])
+            self.w("PLI.openFile(%s, %s, %s);"
+                  % (jf, java_string_literal(mode) if mode else "null",
+                     title_text))
+            return
+        if verb == "CLOSE":
+            self.w("PLI.closeFile(%s);" % jf)
+            return
+        if verb == "READ":
+            into = opts.get("INTO")
+            if into is None:
+                raise CodegenError("line %d: READ needs INTO(...) (SET(...) "
+                                   "for LOCATE-mode BASED variables is not "
+                                   "supported by the Java backend)"
+                                   % stmt.lineno)
+            if finfo.file_indexed:
+                if "KEY" in opts:
+                    key_text = self._gen_key_text(opts["KEY"])
+                    rec_tmp = self._new_temp()
+                    self.w("String %s = PLI.readIndexedByKey(%s, %s);"
+                          % (rec_tmp, jf, key_text))
+                else:
+                    pair_tmp = self._new_temp()
+                    self.w("String[] %s = PLI.readIndexedSequential(%s);"
+                          % (pair_tmp, jf))
+                    rec_tmp = self._new_temp()
+                    self.w("String %s = %s[1];" % (rec_tmp, pair_tmp))
+                    if "KEYTO" in opts:
+                        self._gen_keyto_store(opts["KEYTO"],
+                                              "%s[0]" % pair_tmp, stmt.lineno)
+            else:
+                rec_tmp = self._new_temp()
+                self.w("String %s = PLI.readConsecutive(%s);" % (rec_tmp, jf))
+            self._gen_record_into(into, rec_tmp, stmt.lineno)
+            return
+        if verb in ("WRITE", "REWRITE"):
+            from_ = opts.get("FROM")
+            if from_ is None:
+                raise CodegenError("line %d: %s needs FROM(...)"
+                                   % (stmt.lineno, verb))
+            rec_text = self._gen_record_from(from_, stmt.lineno)
+            if finfo.file_indexed:
+                if verb == "WRITE":
+                    keyopt = opts.get("KEYFROM")
+                else:
+                    keyopt = opts.get("KEY", opts.get("KEYFROM"))
+                if keyopt is None:
+                    raise CodegenError("line %d: %s on an INDEXED file "
+                                       "needs a key" % (stmt.lineno, verb))
+                key_text = self._gen_key_text(keyopt)
+                call = "PLI.writeIndexed" if verb == "WRITE" \
+                    else "PLI.rewriteIndexed"
+                self.w("%s(%s, %s, %s);" % (call, jf, key_text, rec_text))
+            else:
+                if verb == "REWRITE":
+                    raise CodegenError("line %d: REWRITE requires an "
+                                       "INDEXED file" % stmt.lineno)
+                self.w("PLI.writeConsecutive(%s, %s);" % (jf, rec_text))
+            return
+        if verb == "DELETE":
+            if not finfo.file_indexed or "KEY" not in opts:
+                raise CodegenError("line %d: DELETE needs an INDEXED file "
+                                   "and KEY(...)" % stmt.lineno)
+            key_text = self._gen_key_text(opts["KEY"])
+            self.w("PLI.deleteIndexed(%s, %s);" % (jf, key_text))
+            return
+        raise CodegenError("line %d: %s is not supported by the Java "
+                           "backend" % (stmt.lineno, verb))
+
+    def _gen_key_text(self, node):
+        """Java text for a KEY/KEYFROM expression, converted to the
+        String form used as the INDEXED file's map key -- mirrors the
+        interpreter's `_file_key` (`to_string(v).strip()`, non-REGIONAL
+        case; REGIONAL is not supported by this backend)."""
+        text, kind = self.expr(node)
+        if kind in ("long", "double"):
+            return "PLI.toStr(%s)" % text
+        return "(%s).trim()" % text
+
+    def _leaf_width(self, info):
+        """Fixed field width for one record-I/O leaf, mirroring the
+        interpreter's `_leaf_width` (PICTURE not yet implemented in this
+        backend, so that case does not arise here)."""
+        if info.kind == "string":
+            return info.char_len if isinstance(info.char_len, int) else \
+                (8 if info.is_bit else 24)
+        if info.kind == "long":
+            return 12
+        return 24  # double / complex / event
+
+    def _gen_record_from(self, ref, lineno):
+        """Java expression text for the record string assembled from a
+        WRITE/REWRITE FROM(...) target, mirroring `_record_of_value`."""
+        text, result = self._resolve_struct_node(ref, lineno)
+        if isinstance(result, StructType):
+            parts = []
+            for ltext, linfo in self._struct_leaves(result, text):
+                justify = "PLI.recNum" if linfo.kind in ("long", "double") \
+                    else "PLI.recChar"
+                w = self._leaf_width(linfo)
+                if linfo.is_array:
+                    for idx in range(linfo.size):
+                        parts.append("%s(PLI.toStr(%s[%d]), %d)"
+                                     % (justify, ltext, idx, w))
+                else:
+                    parts.append("%s(PLI.toStr(%s[0]), %d)"
+                                 % (justify, ltext, w))
+            return " + ".join(parts) if parts else '""'
+        if result.is_array:
+            raise CodegenError("line %d: WRITE/REWRITE FROM a whole array "
+                               "is not supported by the Java backend"
+                               % lineno)
+        return "PLI.toStr(%s)" % text
+
+    def _gen_record_into(self, ref, record_var, lineno):
+        """Emit assignment statement(s) filling a READ INTO(...) target
+        from the Java String `record_var`, mirroring `_fill_from_record`
+        (structure target) / plain `convert()` (scalar target)."""
+        if not isinstance(ref, (N.Ref, N.Member)):
+            raise CodegenError("line %d: READ INTO target must be a "
+                               "variable" % lineno)
+        text, result = self._resolve_struct_node(ref, lineno)
+        if isinstance(result, StructType):
+            pos = 0
+            for ltext, linfo in self._struct_leaves(result, text):
+                w = self._leaf_width(linfo)
+                if linfo.is_array:
+                    for idx in range(linfo.size):
+                        chunk = "%s.substring(%d, %d)" \
+                            % (record_var, pos, pos + w)
+                        self._store_string_into_leaf(
+                            "%s[%d]" % (ltext, idx), linfo, chunk)
+                        pos += w
+                else:
+                    chunk = "%s.substring(%d, %d)" % (record_var, pos, pos + w)
+                    self._store_string_into_leaf("%s[0]" % ltext, linfo, chunk)
+                    pos += w
+            return
+        if result.is_array:
+            raise CodegenError("line %d: READ INTO a whole array is not "
+                               "supported by the Java backend" % lineno)
+        self._store_string_into_leaf(text, result, record_var)
+
+    def _gen_keyto_store(self, ref, text_expr, lineno):
+        if not isinstance(ref, (N.Ref, N.Member)):
+            raise CodegenError("line %d: KEYTO target must be a plain "
+                               "scalar variable" % lineno)
+        ttext, tresult = self._resolve_struct_node(ref, lineno)
+        if isinstance(tresult, StructType) or tresult.is_array:
+            raise CodegenError("line %d: KEYTO target must be a plain "
+                               "scalar variable" % lineno)
+        self._store_string_into_leaf(ttext, tresult, text_expr)
+
+    def _store_string_into_leaf(self, lhs, info, chunk_text):
+        """Store a Java String expression `chunk_text` into scalar leaf
+        `lhs`, converting to the leaf's declared type -- mirrors
+        `convert(str_value, decl)` as used by `_fill_from_record`."""
+        if info.kind == "long":
+            tmp = self._new_temp()
+            self.w("String %s = (%s).trim();" % (tmp, chunk_text))
+            self.w("%s = %s.isEmpty() ? 0L : Long.parseLong(%s);"
+                  % (lhs, tmp, tmp))
+        elif info.kind == "double":
+            tmp = self._new_temp()
+            self.w("String %s = (%s).trim();" % (tmp, chunk_text))
+            self.w("%s = %s.isEmpty() ? 0.0 : Double.parseDouble(%s);"
+                  % (lhs, tmp, tmp))
+        else:
+            self.w("%s = %s;" % (lhs, self._pad_if_char(chunk_text, info)))
+
     def _gen_call(self, name, args, lineno):
         jname = sanitize(name)
         arg_texts = []
@@ -694,15 +1358,30 @@ class JavaCodeGen:
         return "new %s(%s).invoke(%s)" % (jname, "", ", ".join(arg_texts))
 
     def _arg_expr(self, node):
-        if isinstance(node, N.Ref) and node.args is None \
-                and self.ctx.lookup(node.name) is not None:
-            return sanitize(node.name)
+        byref = self._byref_arg_text(node, getattr(node, "lineno", 0))
+        if byref is not None:
+            return byref
         text, kind = self.expr(node)
         java_elem = _JAVA_ELEM.get(kind, "String" if kind == "bitstring" else None)
         if java_elem is None:
             raise CodegenError("cannot pass a %s expression as an argument"
                                % kind)
         return "new %s[]{%s}" % (java_elem, text)
+
+    def _byref_arg_text(self, node, lineno):
+        """Java text for passing a plain variable/member reference BY
+        REFERENCE as a CALL argument (the box/array/object itself, not a
+        copy) -- None if `node` isn't simple enough for this, in which
+        case the caller falls back to a dummy (copy) argument."""
+        if not isinstance(node, (N.Ref, N.Member)) or node.args is not None:
+            return None
+        try:
+            text, result = self._resolve_struct_node(node, lineno)
+        except CodegenError:
+            return None
+        if isinstance(result, StructType):
+            return text
+        return text[:-3] if text.endswith("[0]") else text
 
     def gen_If(self, stmt):
         cond, kind = self.expr(stmt.cond)
@@ -844,7 +1523,14 @@ class JavaCodeGen:
             self.w("return;")
         else:
             text, kind = self.expr(stmt.value)
-            self.w("return %s;" % text)
+            if getattr(self.ctx, "ret_kind", None) is None:
+                # RETURN(x) in a procedure without RETURNS: like the
+                # interpreter, evaluate x and discard it (a void method
+                # can't `return x;`, e.g. hello.pli's return(0))
+                self.w("{ Object _discard = %s; }" % text)
+                self.w("return;")
+            else:
+                self.w("return %s;" % text)
 
     def gen_Stop(self, stmt):
         # System.exit() bypasses the main()'s try/finally, so the final
@@ -908,10 +1594,10 @@ class JavaCodeGen:
             elif kind == "LIST":
                 args = []
                 for e in clause[1]:
-                    text, k = self.expr(e)
-                    if k == "bitstring":
-                        text = "PLI.asBits(%s)" % text
-                    args.append(text)
+                    for text, k in self._flatten_put_list_item(e, lineno):
+                        if k == "bitstring":
+                            text = "PLI.asBits(%s)" % text
+                        args.append(text)
                 self.w("PLI.putList(%s);" % ", ".join(args))
             elif kind == "EDIT":
                 self._gen_put_edit(clause[1], clause[2])
@@ -933,34 +1619,71 @@ class JavaCodeGen:
                 raise CodegenError("PUT %s is not supported by the Java "
                                    "backend" % kind)
 
+    def _flatten_put_list_item(self, e, lineno):
+        """Expand a PUT LIST item into a flat list of (java_text, kind)
+        pairs: a bare whole array or structure reference unrolls (at
+        codegen time) into its individual elements/leaves, matching the
+        interpreter's PUT LIST behavior (list(arr.data) / leaf_values());
+        anything else is a single item."""
+        if isinstance(e, (N.Ref, N.Member)) and e.args is None:
+            text, result = self._resolve_struct_node(e, lineno)
+            if isinstance(result, StructType):
+                out = []
+                for ltext, linfo in self._struct_leaves(result, text):
+                    if linfo.is_array:
+                        out.extend(
+                            self._flatten_array_leaf(ltext, linfo, lineno))
+                    else:
+                        out.append(("%s[0]" % ltext, self._ref_kind(linfo)))
+                return out
+            if result.is_array:
+                return self._flatten_array_leaf(text, result, lineno)
+        text, kind = self.expr(e)
+        return [(text, kind)]
+
+    def _flatten_array_leaf(self, jn, info, lineno):
+        if info.dims is None:
+            raise CodegenError(
+                "line %d: PUT LIST/PUT DATA on a whole assumed-size "
+                "array is not supported by the Java backend" % lineno)
+        k = self._ref_kind(info)
+        return [("%s[%d]" % (jn, idx), k) for idx in range(info.size)]
+
     def _data_pair(self, ref, lineno):
         """(java_name_expr, java_value_expr, value_kind) for one PUT/GET
-        DATA list entry -- a plain scalar or a single array element."""
-        if not isinstance(ref, N.Ref):
+        DATA list entry -- a plain scalar or a single array element,
+        including a structure member (e.g. EMP.SALARY)."""
+        if not isinstance(ref, (N.Ref, N.Member)):
             raise CodegenError("line %d: PUT/GET DATA list must be plain "
                                "variable or array-element references"
                                % lineno)
-        info = self._sym(ref.name, lineno)
+        text, result = self._resolve_struct_node(ref, lineno)
+        if isinstance(result, StructType):
+            raise CodegenError("line %d: PUT/GET DATA on a whole "
+                               "structure is not supported by the Java "
+                               "backend" % lineno)
+        display_name = self._data_display_name(ref)
         if ref.args is not None:
-            if not info.is_array:
-                raise CodegenError("line %d: %s is not an array"
-                                   % (lineno, ref.name))
             sub_texts = [self.expr(a)[0] for a in ref.args]
-            parts = [java_string_literal(ref.name + "(")]
+            parts = [java_string_literal(display_name + "(")]
             for i, st in enumerate(sub_texts):
                 if i:
                     parts.append('","')
                 parts.append("(%s)" % st)
             parts.append('")"')
             name_java = " + ".join(parts)
-        elif info.is_array:
+        elif result.is_array:
             raise CodegenError("line %d: PUT/GET DATA on a whole array "
                                "(%s) is not supported by the Java backend"
-                               % (lineno, ref.name))
+                               % (lineno, display_name))
         else:
-            name_java = java_string_literal(ref.name)
-        value_text, value_kind = self.expr(ref)
-        return name_java, value_text, value_kind
+            name_java = java_string_literal(display_name)
+        return name_java, text, self._ref_kind(result)
+
+    def _data_display_name(self, node):
+        if isinstance(node, N.Ref):
+            return node.name
+        return self._data_display_name(node.base) + "." + node.name
 
     def _expand_formats(self, items, depth=0):
         """Expand (n)FMT repetition groups and R(label) remote FORMAT
@@ -1120,6 +1843,11 @@ class JavaCodeGen:
         name = node.name
         info = self.ctx.lookup(name)
         if info is not None:
+            if info.kind == "struct":
+                if node.args is not None:
+                    raise CodegenError("%s is a structure, not an array"
+                                       % name)
+                return (sanitize(name), "struct")
             jn = sanitize(name)
             k = self._ref_kind(info)
             if node.args is not None:
@@ -1133,8 +1861,24 @@ class JavaCodeGen:
             return ("%s[0]" % jn, k)
         if node.args is not None:
             return self._builtin_or_call(name, node.args)
+        # unqualified reference to a structure member, e.g. FIRST meaning
+        # EMP.NAME.FIRST
+        found = self._search_unqualified(name)
+        if found is not None:
+            path, result = found
+            text, _ = self._build_path_text("", path, result, None,
+                                            getattr(node, "lineno", 0))
+            if isinstance(result, StructType):
+                return (text, "struct")
+            return (text, self._ref_kind(result))
         raise CodegenError("%s is not declared (the Java backend has no "
                            "implicit-declaration fallback)" % name)
+
+    def eval_Member(self, node):
+        text, result = self._resolve_struct_node(node, node.lineno)
+        if isinstance(result, StructType):
+            return (text, "struct")
+        return (text, self._ref_kind(result))
 
     def _subscript_index(self, info, args, jn, lineno):
         """Java expression text for the flat, bounds-checked, 0-based
@@ -1292,7 +2036,9 @@ class JavaCodeGen:
         rtext, rkind = self.expr(node.right)
         if op == "CONCAT":
             kind = "bitstring" if lkind == rkind == "bitstring" else "string"
-            return ("PLI.concat(%s, %s)" % (ltext, rtext), kind)
+            return ("PLI.concat(%s, %s)"
+                  % (self._as_concat_string(ltext, lkind),
+                     self._as_concat_string(rtext, rkind)), kind)
         if op in ("EQ", "NE", "LT", "LE", "GT", "GE"):
             return (self._compare(op, ltext, lkind, rtext, rkind), "boolean")
         if lkind == "complex" or rkind == "complex":
@@ -1364,6 +2110,19 @@ class JavaCodeGen:
 
     def _eq(self, ltext, lkind, rtext, rkind):
         return self._compare("EQ", ltext, lkind, rtext, rkind)
+
+    def _as_concat_string(self, text, kind):
+        """Java text for one `||` operand converted to String, mirroring
+        the interpreter's `to_string()` (CONCAT always stringifies both
+        sides, even numeric ones -- e.g. `'L00' || I`)."""
+        if kind in ("string", "bitstring"):
+            return text
+        if kind in ("long", "double"):
+            return "PLI.toStr(%s)" % text
+        if kind == "boolean":
+            return "PLI.b(%s)" % text
+        raise CodegenError("CONCAT (||) with a %s operand is not "
+                           "supported by the Java backend" % kind)
 
     def _as_bool(self, text, kind):
         if kind == "boolean":

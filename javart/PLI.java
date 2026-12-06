@@ -1,10 +1,17 @@
 import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileReader;
+import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -519,4 +526,163 @@ public final class PLI {
 
     public static boolean completion(Event ev) { return ev.isComplete(); }
     public static long status(Event ev) { return ev.status; }
+
+    // ---- record I/O: CONSECUTIVE (line-per-record text files) and
+    // INDEXED (in-memory TreeMap, persisted as sorted key\trecord lines) ----
+
+    public static final class PLIFile {
+        public final String name;
+        public String title;
+        public boolean indexed;
+        public String mode;              // "INPUT" | "OUTPUT" | "UPDATE"
+        BufferedReader reader;
+        BufferedWriter writer;
+        TreeMap<String, String> index;   // non-null only while open+indexed
+        Iterator<String> seqKeys;
+        boolean dirty;
+
+        public PLIFile(String name) { this.name = name; }
+
+        String path() {
+            return title != null ? title : (name.toLowerCase() + ".dat");
+        }
+
+        boolean isOpen() { return reader != null || writer != null || index != null; }
+    }
+
+    public static PLIFile mkFile(String name, boolean indexed) {
+        PLIFile f = new PLIFile(name);
+        f.indexed = indexed;
+        return f;
+    }
+
+    public static void openFile(PLIFile f, String mode, String title) {
+        if (f.isOpen()) return;
+        if (title != null) f.title = title;
+        f.mode = mode != null ? mode : (f.mode != null ? f.mode : "INPUT");
+        String path = f.path();
+        try {
+            if (f.indexed) {
+                f.index = new TreeMap<>();
+                if (!"OUTPUT".equals(f.mode)) {
+                    File file = new File(path);
+                    if (file.exists()) {
+                        try (BufferedReader r = new BufferedReader(new FileReader(file))) {
+                            String line;
+                            while ((line = r.readLine()) != null) {
+                                int tab = line.indexOf('\t');
+                                if (tab >= 0) f.index.put(line.substring(0, tab),
+                                                          line.substring(tab + 1));
+                            }
+                        }
+                    }
+                }
+                f.seqKeys = null;
+                f.dirty = false;
+            } else if ("OUTPUT".equals(f.mode)) {
+                f.writer = new BufferedWriter(new FileWriter(path));
+            } else {
+                f.reader = new BufferedReader(new FileReader(path));
+            }
+        } catch (IOException e) {
+            throw new PLIError("UNDEFINEDFILE",
+                "cannot open file " + f.name + " (" + path + "): " + e);
+        }
+    }
+
+    public static void closeFile(PLIFile f) {
+        try {
+            if (f.indexed) {
+                if (f.dirty) {
+                    try (BufferedWriter w = new BufferedWriter(new FileWriter(f.path()))) {
+                        for (Map.Entry<String, String> e : f.index.entrySet())
+                            w.write(e.getKey() + "\t" + e.getValue() + "\n");
+                    }
+                }
+                f.index = null;
+                f.seqKeys = null;
+            }
+            if (f.reader != null) { f.reader.close(); f.reader = null; }
+            if (f.writer != null) { f.writer.close(); f.writer = null; }
+        } catch (IOException e) {
+            throw new PLIError("ERROR", "error closing file " + f.name + ": " + e);
+        }
+    }
+
+    public static String readConsecutive(PLIFile f) {
+        if (f.reader == null)
+            throw new PLIError("ERROR", "file " + f.name + " is not open for READ");
+        try {
+            String line = f.reader.readLine();
+            if (line == null)
+                throw new PLIError("ENDFILE", "end of file " + f.name);
+            return line;
+        } catch (IOException e) {
+            throw new PLIError("ERROR", "read error on " + f.name + ": " + e);
+        }
+    }
+
+    public static void writeConsecutive(PLIFile f, String record) {
+        if (f.writer == null)
+            throw new PLIError("ERROR", "file " + f.name + " is not open for WRITE");
+        try {
+            f.writer.write(record);
+            f.writer.write("\n");
+        } catch (IOException e) {
+            throw new PLIError("ERROR", "write error on " + f.name + ": " + e);
+        }
+    }
+
+    public static String readIndexedByKey(PLIFile f, String key) {
+        String v = f.index.get(key);
+        if (v == null)
+            throw new PLIError("KEY", "key '" + key + "' not found in " + f.name);
+        return v;
+    }
+
+    /** Returns {key, record}; call readIndexedSeqKey/-Record on the result. */
+    public static String[] readIndexedSequential(PLIFile f) {
+        if (f.seqKeys == null) f.seqKeys = f.index.keySet().iterator();
+        if (!f.seqKeys.hasNext())
+            throw new PLIError("ENDFILE", "end of file " + f.name);
+        String key = f.seqKeys.next();
+        return new String[]{key, f.index.get(key)};
+    }
+
+    public static void writeIndexed(PLIFile f, String key, String record) {
+        f.index.put(key, record);
+        f.dirty = true;
+    }
+
+    public static void rewriteIndexed(PLIFile f, String key, String record) {
+        if (!f.index.containsKey(key))
+            throw new PLIError("KEY", "key '" + key + "' not found in " + f.name);
+        f.index.put(key, record);
+        f.dirty = true;
+    }
+
+    public static void deleteIndexed(PLIFile f, String key) {
+        if (!f.index.containsKey(key))
+            throw new PLIError("KEY", "key '" + key + "' not found in " + f.name);
+        f.index.remove(key);
+        f.dirty = true;
+    }
+
+    // ---- fixed-width record field encoding (WRITE/REWRITE FROM) ----
+
+    public static String toStr(long v) { return String.valueOf(v); }
+    public static String toStr(double v) { return fmtNum(v); }
+    public static String toStr(String v) { return v; }
+
+    /** FIXED/FLOAT record fields: truncate to width w, then right-justify. */
+    public static String recNum(String s, int w) {
+        String t = s.length() > w ? s.substring(0, w) : s;
+        return t.length() >= w ? t : " ".repeat(w - t.length()) + t;
+    }
+
+    /** CHAR/BIT record fields: truncate to width w, then left-justify. */
+    public static String recChar(String s, int w) {
+        String t = s.length() > w ? s.substring(0, w) : s;
+        return t.length() >= w ? t : t + " ".repeat(w - t.length());
+    }
 }

@@ -1,0 +1,46 @@
+/* Exercises the Java backend's new structures support: nested
+   structures, LIKE, qualified and partially-qualified access,
+   structure assignment, structure CALL parameters, PUT LIST on a
+   whole structure/array. No BEGIN blocks (not supported). */
+STRUCTEST: PROC OPTIONS(MAIN);
+   DCL 1 EMP,
+         2 NAME,
+           3 FIRST CHAR(10) VARYING,
+           3 LAST  CHAR(12) VARYING,
+         2 SALARY  FIXED,
+         2 YEARS   FIXED;
+   DCL 1 BACKUP LIKE EMP;
+   DCL RAISE FIXED;
+
+   EMP.NAME.FIRST = 'GRACE';
+   EMP.LAST = 'HOPPER';        /* partial qualification */
+   EMP.SALARY = 120000;
+   EMP.YEARS = 40;
+
+   PUT LIST('Employee:', EMP.FIRST, EMP.NAME.LAST);
+   PUT SKIP LIST('Salary:', EMP.SALARY, 'Years:', EMP.YEARS);
+
+   BACKUP = EMP;                /* structure assignment */
+   BACKUP.SALARY = 999;
+   PUT SKIP LIST('Backup salary:', BACKUP.SALARY,
+                'orig still:', EMP.SALARY);
+
+   RAISE = 5000;
+   CALL GIVE_RAISE(EMP, RAISE);
+   PUT SKIP LIST('After raise, EMP.SALARY =', EMP.SALARY);
+
+   PUT SKIP(2) LIST('whole structure via PUT LIST:');
+   PUT SKIP LIST(EMP);
+
+GIVE_RAISE: PROC(E, AMOUNT);
+   DCL 1 E,
+         2 NAME,
+           3 FIRST CHAR(10) VARYING,
+           3 LAST  CHAR(12) VARYING,
+         2 SALARY  FIXED,
+         2 YEARS   FIXED;
+   DCL AMOUNT FIXED;
+   E.SALARY = E.SALARY + AMOUNT;
+END GIVE_RAISE;
+
+END STRUCTEST;

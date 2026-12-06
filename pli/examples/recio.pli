@@ -1,0 +1,57 @@
+/* Record I/O for the Java backend: CONSECUTIVE + INDEXED files
+   (OPEN/CLOSE/READ/WRITE/REWRITE/DELETE, KEY/KEYFROM/KEYTO). No ON
+   ENDFILE here (the Java backend has no ON-condition support yet, see
+   README) -- sequential sweeps are bounded by a known record count
+   instead, unlike stage4.pli's interpreter-only version. */
+RECIO: PROC OPTIONS(MAIN);
+   %INCLUDE 'empdef';
+   DCL MASTER FILE RECORD KEYED ENV(INDEXED);
+   DCL LOG    FILE RECORD OUTPUT;
+   DCL K      CHAR(4);
+   DCL I      FIXED;
+
+   /* ---- INDEXED file: write, read by key, rewrite, delete, sequential ---- */
+   OPEN FILE(MASTER) UPDATE TITLE('recio_master.dat');
+
+   EMP.ID = 'E001'; EMP.NAME = 'HOPPER';   EMP.DEPT = 'RSCH'; EMP.WAGE = 5000;
+   WRITE FILE(MASTER) FROM(EMP) KEYFROM(EMP.ID);
+   EMP.ID = 'E002'; EMP.NAME = 'DIJKSTRA'; EMP.DEPT = 'MATH'; EMP.WAGE = 4500;
+   WRITE FILE(MASTER) FROM(EMP) KEYFROM(EMP.ID);
+   EMP.ID = 'E003'; EMP.NAME = 'KNUTH';    EMP.DEPT = 'MATH'; EMP.WAGE = 4800;
+   WRITE FILE(MASTER) FROM(EMP) KEYFROM(EMP.ID);
+
+   READ FILE(MASTER) INTO(EMP) KEY('E002');
+   PUT SKIP LIST('by key E002:', EMP.NAME, EMP.WAGE);
+
+   EMP.WAGE = 9999;
+   REWRITE FILE(MASTER) FROM(EMP) KEY('E002');
+   DELETE FILE(MASTER) KEY('E003');
+   CLOSE FILE(MASTER);
+
+   OPEN FILE(MASTER) INPUT TITLE('recio_master.dat');
+   PUT SKIP LIST('sequential:');
+   DO I = 1 TO 2;    /* E001 and rewritten E002 remain; E003 was deleted */
+      READ FILE(MASTER) INTO(EMP) KEYTO(K);
+      PUT SKIP LIST(K, EMP.NAME, EMP.DEPT, EMP.WAGE);
+   END;
+   CLOSE FILE(MASTER);
+
+   /* ---- CONSECUTIVE file ---- */
+   OPEN FILE(LOG) OUTPUT TITLE('recio_log.dat');
+   DO I = 1 TO 2;
+      EMP.ID = 'L00' || I;
+      EMP.NAME = 'ROW' || I;
+      EMP.DEPT = 'GEN ';
+      EMP.WAGE = I * 100;
+      WRITE FILE(LOG) FROM(EMP);
+   END;
+   CLOSE FILE(LOG);
+
+   OPEN FILE(LOG) INPUT TITLE('recio_log.dat');
+   PUT SKIP LIST('log file:');
+   DO I = 1 TO 2;
+      READ FILE(LOG) INTO(EMP);
+      PUT SKIP LIST(EMP.ID, EMP.NAME, EMP.WAGE);
+   END;
+   CLOSE FILE(LOG);
+END RECIO;
